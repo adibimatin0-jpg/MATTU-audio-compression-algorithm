@@ -88,119 +88,110 @@ impl Lms {
     }
 }
 
-/// The per-channel cascade: long filter, short filter, and (for the second
-/// channel of a stereo pair) a filter fed by the first channel's residual.
+/// The per-channel cascade: LMS filters in series on the LPC residual
+/// (each predicts what the filters before it left over), then, for the second
+/// channel of a stereo pair, a filter fed by the first channel's residual at
+/// the same moment. A stage-3 mixer combines all predictions.
 pub struct Stage2 {
-    long: Lms,
-    short: Lms,
+    filters: Vec<Lms>,
     cross: Lms,
-    /// Weights (Q14) for combining the three predictions.
-    mw: [i64; 3],
+    has_cross: bool,
+    /// Weights (Q14) for combining the predictions.
+    mw: Vec<i64>,
     mstep: i64,
+    p: Vec<i64>,
+    e: Vec<i64>,
 }
 
+#[derive(Clone, Debug)]
 pub struct Stage2Settings {
-    pub long: usize,
-    pub long_shift: u32,
-    pub short: usize,
-    pub short_shift: u32,
-    pub cross: usize,
-    pub cross_shift: u32,
-    /// Step for the weights combining the three predictions (0 = plain sum).
+    /// (taps, shift) of each cascade filter, in order.
+    pub filters: Vec<(usize, u32)>,
+    /// (taps, shift) of the cross-channel filter; 0 taps = none.
+    pub cross: (usize, u32),
+    /// Step for the weights combining the predictions (0 = plain sum).
     pub mix_step: i64,
 }
 
-pub const DEFAULT: Stage2Settings = Stage2Settings {
-    long: 512,
-    long_shift: 16,
-    short: 16,
-    short_shift: 14,
-    cross: 16,
-    cross_shift: 14,
-    mix_step: 256,
-};
+impl Default for Stage2Settings {
+    fn default() -> Self {
+        Stage2Settings { filters: vec![(512, 16), (16, 14), (4, 12), (2, 12)], cross: (16, 14), mix_step: 256 }
+    }
+}
 
 impl Stage2 {
     pub fn new(s: &Stage2Settings) -> Self {
+        let k = s.filters.len() + 1;
         Stage2 {
-            long: Lms::with(s.long, s.long_shift),
-            short: Lms::with(s.short, s.short_shift),
-            cross: Lms::with(s.cross, s.cross_shift),
-            mw: [1 << 14; 3],
+            filters: s.filters.iter().map(|&(n, sh)| Lms::with(n, sh)).collect(),
+            cross: Lms::with(s.cross.0, s.cross.1),
+            has_cross: s.cross.0 > 0,
+            mw: vec![1 << 14; k],
             mstep: s.mix_step,
+            p: vec![0; k],
+            e: vec![0; k + 1],
         }
+    }
+
+    fn predictions(&mut self, other: Option<i64>) {
+        for (i, f) in self.filters.iter().enumerate() {
+            self.p[i] = f.predict();
+        }
+        let k = self.filters.len();
+        self.p[k] = match other {
+            Some(o) if self.has_cross => {
+                self.cross.push(o);
+                self.cross.predict()
+            }
+            _ => 0,
+        };
+    }
+
+    #[inline]
+    fn combine(&self) -> i64 {
+        if self.mstep == 0 {
+            return self.p.iter().fold(0i64, |a, &b| a.wrapping_add(b));
+        }
+        let s: i64 = self.mw.iter().zip(&self.p).map(|(&w, &p)| w.wrapping_mul(p)).fold(0, i64::wrapping_add);
+        s >> 14
     }
 
     /// Encoder: LPC residual `e1` -> final residual. `other` = the first
     /// channel's final residual at this time, if this is a second channel.
     pub fn encode(&mut self, e1: i64, other: Option<i64>) -> i64 {
-        let pa = self.long.predict();
-        let pb = self.short.predict();
-        let pc = match other {
-            Some(o) => {
-                self.cross.push(o);
-                self.cross.predict()
-            }
-            None => 0,
-        };
-        let r = e1.wrapping_sub(self.combine(pa, pb, pc));
-        let e2 = e1.wrapping_sub(pa);
-        let e3 = e2.wrapping_sub(pb);
-        let ec = e3.wrapping_sub(pc);
-        self.finish(e1, e2, e3, ec, other.is_some());
-        self.mix_adapt(r, pa, pb, pc);
+        self.predictions(other);
+        let r = e1.wrapping_sub(self.combine());
+        self.finish(e1, r, other.is_some());
         r
-    }
-
-    #[inline]
-    fn combine(&self, pa: i64, pb: i64, pc: i64) -> i64 {
-        if self.mstep == 0 {
-            return pa.wrapping_add(pb).wrapping_add(pc);
-        }
-        let s = self.mw[0] * pa + self.mw[1] * pb + self.mw[2] * pc;
-        s >> 14
-    }
-
-    #[inline]
-    fn mix_adapt(&mut self, r: i64, pa: i64, pb: i64, pc: i64) {
-        if self.mstep == 0 || r == 0 {
-            return;
-        }
-        let sr = r.signum();
-        for (w, p) in self.mw.iter_mut().zip([pa, pb, pc]) {
-            *w = (*w + sr * p.signum() * self.mstep).clamp(-(1 << 16), 1 << 16);
-        }
     }
 
     /// Decoder: final residual -> LPC residual.
     pub fn decode(&mut self, r: i64, other: Option<i64>) -> i64 {
-        let pa = self.long.predict();
-        let pb = self.short.predict();
-        let pc = match other {
-            Some(o) => {
-                self.cross.push(o);
-                self.cross.predict()
-            }
-            None => 0,
-        };
-        let e1 = r.wrapping_add(self.combine(pa, pb, pc));
-        let e2 = e1.wrapping_sub(pa);
-        let e3 = e2.wrapping_sub(pb);
-        let ec = e3.wrapping_sub(pc);
-        self.finish(e1, e2, e3, ec, other.is_some());
-        self.mix_adapt(r, pa, pb, pc);
+        self.predictions(other);
+        let e1 = r.wrapping_add(self.combine());
+        self.finish(e1, r, other.is_some());
         e1
     }
 
     #[inline]
-    fn finish(&mut self, e1: i64, e2: i64, e3: i64, r: i64, cross: bool) {
-        self.long.adapt(e2);
-        self.long.push(e1);
-        self.short.adapt(e3);
-        self.short.push(e2);
-        if cross {
-            self.cross.adapt(r);
+    fn finish(&mut self, e1: i64, r: i64, cross: bool) {
+        let k = self.filters.len();
+        self.e[0] = e1;
+        for i in 0..=k {
+            self.e[i + 1] = self.e[i].wrapping_sub(self.p[i]);
+        }
+        for (i, f) in self.filters.iter_mut().enumerate() {
+            f.adapt(self.e[i + 1]);
+            f.push(self.e[i]);
+        }
+        if cross && self.has_cross {
+            self.cross.adapt(self.e[k + 1]);
+        }
+        if self.mstep != 0 && r != 0 {
+            let sr = r.signum();
+            for (w, p) in self.mw.iter_mut().zip(&self.p) {
+                *w = (*w + sr * p.signum() * self.mstep).clamp(-(1 << 16), 1 << 16);
+            }
         }
     }
 }
-

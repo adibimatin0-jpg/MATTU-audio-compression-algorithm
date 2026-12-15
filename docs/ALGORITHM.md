@@ -32,7 +32,7 @@ Stages, applied in series (each stage predicts the error left by the stage befor
 1. **Fixed polynomial** (order 0-4, FLAC style). Cheap baseline:
    `p = 2·x[n-1] - x[n-2]` and so on.
 2. **LPC** of order up to 32, coefficients computed per frame (Levinson-Durbin) and stored quantized in the frame header. *(built in v2; used instead of stage 1 when cheaper, not in series yet)*
-3. **Cascaded adaptive filters (sign-error LMS)** on the LPC residual: 512 taps, then 16 taps, then (second stereo channel) 16 taps fed by the first channel's residual at the same moment. They learn while decoding, so they cost no side information. *(built in v4, `src/lms.rs`)*
+3. **Cascaded adaptive filters (sign-error LMS)** on the LPC residual: 512 taps, then 16, 4 and 2 taps (v5), then (second stereo channel) 16 taps fed by the first channel's residual at the same moment. They learn while decoding, so they cost no side information. *(built in v4, `src/lms.rs`)*
 4. **Stage-3 mixing:** three weights, adapted by sign-sign LMS, combine the three filter predictions. *(built in v4)*
 5. **Long-term (repetition) prediction:** predict a block as gain x an earlier block (a loop or a repeated bar). *(measured, not built: ~0.05% on Loser, see README)*
 

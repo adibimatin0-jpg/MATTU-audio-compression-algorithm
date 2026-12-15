@@ -1,4 +1,4 @@
-//! MAU3: LPC prediction + context-mixing residual coder.
+//! MAU5: LPC + adaptive LMS prediction, context-mixing residual coder.
 //!
 //! Per frame of `FRAME` samples per channel:
 //! - stereo: pick the cheapest of L/R, L/S, R/S, M/S;
@@ -19,13 +19,13 @@
 //! whole original file is checked after decoding.
 
 use crate::cm::{Coder, Decoder, Encoder};
-use crate::lms::{DEFAULT as STAGE2, Stage2};
+use crate::lms::{Stage2, Stage2Settings};
 use crate::model::{bucket, ResidualModel};
 use crate::crc::crc32;
 use crate::wav;
 
-pub const MAGIC: &[u8; 4] = b"MAU4";
-pub const VERSION: u8 = 4;
+pub const MAGIC: &[u8; 4] = b"MAU5";
+pub const VERSION: u8 = 5;
 pub const FRAME: usize = 4096;
 /// Samples of history carried from the previous frame.
 const HIST: usize = 32;
@@ -239,11 +239,22 @@ pub struct Settings {
     pub qbits: Vec<u32>,
     /// Tukey window tapers to try.
     pub windows: Vec<f64>,
+    /// Adaptive filter layout. Only the default can be decoded: other values
+    /// are for measuring compressed size in experiments.
+    pub stage2: Stage2Settings,
+    /// Samples per channel per frame (stored in the file).
+    pub frame: usize,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { orders: (1..=8).collect(), qbits: vec![15], windows: vec![0.5] }
+        Settings {
+            orders: (1..=8).collect(),
+            qbits: vec![15],
+            windows: vec![0.5],
+            stage2: Stage2Settings::default(),
+            frame: FRAME,
+        }
     }
 }
 
@@ -393,7 +404,8 @@ pub fn compress_with(original: &[u8], settings: &Settings) -> Result<Vec<u8>, St
     out.push(VERSION);
     out.extend_from_slice(&w.channels.to_le_bytes());
     out.push(w.bits_per_sample as u8);
-    put_u32(&mut out, FRAME as u32);
+    let frame = settings.frame.max(1);
+    put_u32(&mut out, frame as u32);
     out.extend_from_slice(&(frames as u64).to_le_bytes());
     put_u32(&mut out, crc32(original));
     put_u32(&mut out, w.header.len() as u32);
@@ -403,10 +415,10 @@ pub fn compress_with(original: &[u8], settings: &Settings) -> Result<Vec<u8>, St
 
     let mut enc = Encoder::new();
     let mut model = ResidualModel::new();
-    let mut s2: Vec<Stage2> = (0..ch).map(|_| Stage2::new(&STAGE2)).collect();
+    let mut s2: Vec<Stage2> = (0..ch).map(|_| Stage2::new(&settings.stage2)).collect();
     let mut start = 0;
     while start < frames {
-        let n = FRAME.min(frames - start);
+        let n = frame.min(frames - start);
         let h = HIST.min(start);
         // history + frame, per input channel
         let chan = |c: usize| -> Vec<i64> {
@@ -480,7 +492,7 @@ impl<'a> Cursor<'a> {
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut c = Cursor { d: data, p: 0 };
     if c.take(4)? != MAGIC {
-        return Err("not a MAU4 file".into());
+        return Err("not a MAU5 file".into());
     }
     let version = c.u8()?;
     if version != VERSION {
@@ -506,7 +518,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut samples = vec![0i32; total];
     let mut r = Decoder::new(&data[c.p..]);
     let mut model = ResidualModel::new();
-    let mut s2: Vec<Stage2> = (0..ch).map(|_| Stage2::new(&STAGE2)).collect();
+    let mut s2: Vec<Stage2> = (0..ch).map(|_| Stage2::new(&Stage2Settings::default())).collect();
     let mut a: Vec<i64> = Vec::with_capacity(HIST + frame);
     let mut b: Vec<i64> = Vec::with_capacity(HIST + frame);
     let mut start = 0;

@@ -48,13 +48,15 @@ Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC o
 
 Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the original WAV.
 
-| File | WAV | xz -9e | FLAC -8 | MATTU v1 | MATTU v2 | MATTU v3 | **MATTU v4** |
-|---|---|---|---|---|---|---|---|
-| **Loser (Tame Impala), CD rip, 3:43** | 39,349,762 | 37,457,276 (95.2%) | 27,247,707 (69.2%) | 28,168,337 (71.6%) | 27,085,942 (68.8%) | 26,936,744 (68.5%) | **26,396,978 (67.1%)** |
-| vibe_ace (Kevin MacLeod) | 10,841,422 | 3,343,504 | 1,513,417 | 2,221,913 | 1,439,521 | 1,372,678 | **1,333,778** |
-| brahms_strings | 8,087,118 | 2,842,272 | 1,410,449 | 2,206,062 | 1,360,883 | 1,332,596 | **1,262,652** |
-| drum_bass (admiralbob77) | 4,414,662 | 1,175,828 | 646,722 | 1,001,072 | 619,800 | 598,136 | **583,639** |
-| trumpet_mono (sorohanro) | 470,482 | 250,788 | 122,385 | 128,246 | 108,581 | 103,685 | **99,588** |
+| File | WAV | xz -9e | FLAC -8 | MATTU v1 | MATTU v2 | MATTU v3 | MATTU v4 | **MATTU v5** |
+|---|---|---|---|---|---|---|---|---|
+| **Loser (Tame Impala), CD rip, 3:43** | 39,349,762 | 37,457,276 (95.2%) | 27,247,707 (69.2%) | 28,168,337 (71.6%) | 27,085,942 (68.8%) | 26,936,744 (68.5%) | 26,396,978 (67.1%) | **26,316,948 (66.9%)** |
+| vibe_ace (Kevin MacLeod) | 10,841,422 | 3,343,504 | 1,513,417 | 2,221,913 | 1,439,521 | 1,372,678 | 1,333,778 | **1,322,672** |
+| brahms_strings | 8,087,118 | 2,842,272 | 1,410,449 | 2,206,062 | 1,360,883 | 1,332,596 | 1,262,652 | **1,262,356** |
+| drum_bass (admiralbob77) | 4,414,662 | 1,175,828 | 646,722 | 1,001,072 | 619,800 | 598,136 | 583,639 | **576,955** |
+| trumpet_mono (sorohanro) | 470,482 | 250,788 | 122,385 | 128,246 | 108,581 | 103,685 | 99,588 | **99,372** |
+
+Other lossless codecs on Loser (ffmpeg's encoders): **WavPack highest setting (`-compression_level 8`) 26,752,017 (68.0%)**, TTA 26,894,671 (68.3%). MATTU v5 is 1.6% smaller than WavPack. Monkey's Audio and OptimFROG were not available to test.
 
 - The **Loser** row is the real benchmark: a true lossless CD source. Modern loud masters like this one are hard to compress; ~70% is normal for them.
 - The other four are Creative Commons tracks from [librosa's sample data](https://github.com/librosa/data). They were decoded from lossy Ogg files, and they are 22 kHz mono originals converted to 44.1 kHz stereo, so the two channels are identical and there is nothing above 11 kHz. That makes them unusually easy. Use them for quick checks, not as the headline number.
@@ -76,6 +78,23 @@ Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the
   Measured on the 60 s clip (v3: 7,403,765 bytes): first filter steps were 8x too large (+0.25%, worse than none). 256 taps at the right step -0.92%; 512 taps -0.95%; 1024 taps -0.83%; plus the 16-tap filter -1.15%; plus the cross-channel filter -1.23%; plus the stage-3 mixer -1.58%; plus LPC orders 1-8 -1.96%. A single fixed stereo mode was worse than choosing per frame.
 
   **Repetition ("code the predictable parts as a function") was measured and not built.** `tools/repetition_probe.py` looks for each block's best match in the previous 10 s. Loser does repeat every 8.66 s (4 bars), but vocals, effects and mixing make each pass different: the typical correlation is 0.12 (about chance), only 3% of blocks exceed 0.3, and the ideal net gain is ~0.05% of the file. It would pay off on music with exact digital loops.
+- **v5 (2026-12-15)**, format `MAU5` (older files no longer decode): filter cascade 512 + 16 + 4 + 2 taps (was 512 + 16). Frame size, LPC limits and the filter layout can now be set in `Settings` for experiments (`examples/tune.rs`). **Loser: -0.30% vs v4, -3.4% vs FLAC -8.** Speed on Loser: compress 14 s, decompress 11.4 s.
+
+  Measured on the 60 s clip (v4: 7,258,673 bytes) and **not kept**, because each was worse or within ±0.05%:
+
+  | Idea | Clip size | vs kept v5 (7,237,465) |
+  |---|---|---|
+  | 2048-tap filter in front | 7,281,558 (v4 base) | worse: learns too slowly |
+  | Learning steps proportional to input size | 7,233,806 | -0.05%, not worth a change |
+  | Coder: other channel's energy + very fast energy as contexts | 7,238,211 | +0.01% |
+  | Frames of 1024 / 2048 / 8192 samples | 7,270,741 / 7,247,604 / 7,238,733 | worse |
+  | Cross-channel filter fed by LPC residual / signal | 7,238,179 / 7,244,775 | worse |
+  | Separate filter state per signal type (L, R, M, S) | 7,243,608 | worse |
+  | Keep stereo mode unless clearly better (hysteresis) | 7,237,126 - 7,240,477 | no gain |
+  | Bias correction by sign of last residuals | 7,252,055 | worse |
+  | Stage-3 weights chosen by residual size | 7,238,460 | worse |
+
+  Where the bits go now (clip): size bucket 2.60 bits/sample, the 2 bits below the top 1.94, lower bits 5.38, sign 0.99. The lower bits and the sign cost what random bits cost: that is the noise floor of this recording. **On Loser, MATTU is close to what this design can reach.**
 
 ## Rules
 
