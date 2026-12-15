@@ -21,7 +21,7 @@
 use crate::cm::{Coder, Decoder, Encoder};
 use crate::lms::{DEFAULT as STAGE2, Stage2};
 use crate::model::{bucket, ResidualModel};
-use crate::crc::crc32;
+use crate::crc::{crc32, Crc32};
 use crate::wav;
 
 pub const MAGIC: &[u8; 4] = b"MAU4";
@@ -456,7 +456,7 @@ struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.p + n > self.d.len() {
+        if n > self.d.len() - self.p {
             return Err("file is truncated".into());
         }
         let s = &self.d[self.p..self.p + n];
@@ -477,48 +477,129 @@ impl<'a> Cursor<'a> {
     }
 }
 
-pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut c = Cursor { d: data, p: 0 };
-    if c.take(4)? != MAGIC {
-        return Err("not a MAU4 file".into());
+/// What a `.mau` file header says about the audio.
+#[derive(Debug, Clone)]
+pub struct Info {
+    pub channels: u16,
+    /// From the stored WAV header (0 if it cannot be read).
+    pub sample_rate: u32,
+    /// Sample frames (one sample per channel).
+    pub frames: u64,
+    /// Samples per channel in a coded frame.
+    pub frame_size: usize,
+    /// CRC-32 of the original WAV file.
+    pub crc: u32,
+    /// Original WAV bytes before the samples.
+    pub header: Vec<u8>,
+    /// Original WAV bytes after the samples.
+    pub trailer: Vec<u8>,
+    /// Size of the `.mau` file.
+    pub file_size: usize,
+}
+
+/// Decodes a `.mau` file one coded frame at a time, so a player can start
+/// before the whole file is decoded. The CRC of the original WAV is computed
+/// along the way and checked by `finish`.
+pub struct StreamDecoder<'a> {
+    pub info: Info,
+    r: Decoder<'a>,
+    body: usize,
+    model: ResidualModel,
+    s2: Vec<Stage2>,
+    a: Vec<i64>,
+    b: Vec<i64>,
+    /// The last (up to) HIST decoded sample frames, interleaved.
+    hist: Vec<i32>,
+    buf: Vec<i32>,
+    start: usize,
+    crc: Crc32,
+}
+
+impl<'a> StreamDecoder<'a> {
+    pub fn new(data: &'a [u8]) -> Result<Self, String> {
+        let mut c = Cursor { d: data, p: 0 };
+        if c.take(4)? != MAGIC {
+            return Err("not a MAU4 file".into());
+        }
+        let version = c.u8()?;
+        if version != VERSION {
+            return Err(format!("unsupported version {version}"));
+        }
+        let channels = c.u16()?;
+        let bits = c.u8()?;
+        let frame_size = c.u32()? as usize;
+        let frames = c.u64()?;
+        let crc = c.u32()?;
+        let hlen = c.u32()? as usize;
+        let header = c.take(hlen)?.to_vec();
+        let tlen = c.u32()? as usize;
+        let trailer = c.take(tlen)?.to_vec();
+        if channels == 0 || bits != 16 || frame_size == 0 || frame_size > 1 << 20 {
+            return Err("corrupt file header".into());
+        }
+        let ch = channels as usize;
+        let total = (frames as usize).checked_mul(ch).ok_or("corrupt length")?;
+        if total / 4 > data.len().saturating_mul(64) {
+            return Err("corrupt length".into()); // more samples than the data could hold
+        }
+        let mut crc32 = Crc32::new();
+        crc32.update(&header);
+        Ok(StreamDecoder {
+            info: Info {
+                channels,
+                sample_rate: wav::sample_rate_of_header(&header).unwrap_or(0),
+                frames,
+                frame_size,
+                crc,
+                header,
+                trailer,
+                file_size: data.len(),
+            },
+            r: Decoder::new(&data[c.p..]),
+            body: c.p,
+            model: ResidualModel::new(),
+            s2: (0..ch).map(|_| Stage2::new(&STAGE2)).collect(),
+            a: Vec::with_capacity(HIST + frame_size),
+            b: Vec::with_capacity(HIST + frame_size),
+            hist: Vec::with_capacity(HIST * ch),
+            buf: Vec::new(),
+            start: 0,
+            crc: crc32,
+        })
     }
-    let version = c.u8()?;
-    if version != VERSION {
-        return Err(format!("unsupported version {version}"));
+
+    /// Sample frames decoded so far.
+    pub fn position(&self) -> u64 {
+        self.start as u64
     }
-    let channels = c.u16()?;
-    let bits = c.u8()?;
-    let frame = c.u32()? as usize;
-    let frames = c.u64()? as usize;
-    let crc = c.u32()?;
-    let hlen = c.u32()? as usize;
-    let header = c.take(hlen)?.to_vec();
-    let tlen = c.u32()? as usize;
-    let trailer = c.take(tlen)?.to_vec();
-    if channels == 0 || bits != 16 || frame == 0 {
-        return Err("corrupt file header".into());
+
+    /// Bytes of the `.mau` file consumed so far (approximate to a few bytes,
+    /// since the arithmetic decoder reads ahead).
+    pub fn bytes_read(&self) -> usize {
+        (self.body + self.r.bytes_read()).min(self.info.file_size)
     }
-    let ch = channels as usize;
-    let total = frames.checked_mul(ch).ok_or("corrupt length")?;
-    if total / 4 > data.len().saturating_mul(64) {
-        return Err("corrupt length".into()); // more samples than the data could hold
-    }
-    let mut samples = vec![0i32; total];
-    let mut r = Decoder::new(&data[c.p..]);
-    let mut model = ResidualModel::new();
-    let mut s2: Vec<Stage2> = (0..ch).map(|_| Stage2::new(&STAGE2)).collect();
-    let mut a: Vec<i64> = Vec::with_capacity(HIST + frame);
-    let mut b: Vec<i64> = Vec::with_capacity(HIST + frame);
-    let mut start = 0;
-    while start < frames {
-        let n = frame.min(frames - start);
-        let h = HIST.min(start);
+
+    /// Decode the next coded frame and append its interleaved samples to
+    /// `out`. Returns the number of sample frames added (0 at the end).
+    pub fn next_frame(&mut self, out: &mut Vec<i32>) -> Result<usize, String> {
+        let frames = self.info.frames as usize;
+        let start = self.start;
+        if start >= frames {
+            return Ok(0);
+        }
+        let ch = self.info.channels as usize;
+        let n = self.info.frame_size.min(frames - start);
+        let h = self.hist.len() / ch;
+        let (r, a, b, hist) = (&mut self.r, &mut self.a, &mut self.b, &self.hist);
+        let buf = &mut self.buf;
+        buf.clear();
+        buf.resize(n * ch, 0);
         if ch == 2 {
             let mode = r.raw(0, 2);
             a.clear();
             b.clear();
-            for i in start - h..start {
-                let (l, rr) = (samples[i * 2] as i64, samples[i * 2 + 1] as i64);
+            for i in 0..h {
+                let (l, rr) = (hist[i * 2] as i64, hist[i * 2 + 1] as i64);
                 let (x, y) = match mode {
                     LR => (l, rr),
                     LS => (l, side(l, rr)),
@@ -528,8 +609,8 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                 a.push(x);
                 b.push(y);
             }
-            let ra = read_channel(&mut r, &mut model, &mut s2[0], 0, &mut a, h, n, None)?;
-            read_channel(&mut r, &mut model, &mut s2[1], 1, &mut b, h, n, Some(&ra))?;
+            let ra = read_channel(r, &mut self.model, &mut self.s2[0], 0, a, h, n, None)?;
+            read_channel(r, &mut self.model, &mut self.s2[1], 1, b, h, n, Some(&ra))?;
             for i in 0..n {
                 let (x, y) = (a[h + i], b[h + i]);
                 let (l, rr) = match mode {
@@ -541,36 +622,69 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                         (rr + y, rr)
                     }
                 };
-                let o = (start + i) * 2;
-                samples[o] = l as i32;
-                samples[o + 1] = rr as i32;
+                buf[i * 2] = l as i32;
+                buf[i * 2 + 1] = rr as i32;
             }
         } else {
             for cc in 0..ch {
                 a.clear();
-                for i in start - h..start {
-                    a.push(samples[i * ch + cc] as i64);
+                for i in 0..h {
+                    a.push(hist[i * ch + cc] as i64);
                 }
-                read_channel(&mut r, &mut model, &mut s2[cc], cc.min(1), &mut a, h, n, None)?;
+                read_channel(r, &mut self.model, &mut self.s2[cc], cc.min(1), a, h, n, None)?;
                 for i in 0..n {
-                    samples[(start + i) * ch + cc] = a[h + i] as i32;
+                    buf[i * ch + cc] = a[h + i] as i32;
                 }
             }
         }
-        start += n;
+        // keep the last HIST sample frames as history for the next frame
+        let keep = HIST.min(h + n);
+        let mut nh = Vec::with_capacity(keep * ch);
+        let from_old = keep.saturating_sub(n);
+        nh.extend_from_slice(&self.hist[(h - from_old) * ch..]);
+        nh.extend_from_slice(&buf[(n - (keep - from_old)) * ch..]);
+        self.hist = nh;
+        for &s in buf.iter() {
+            self.crc.update(&(s as i16).to_le_bytes());
+        }
+        out.extend_from_slice(buf);
+        self.start += n;
+        Ok(n)
     }
 
-    let out = wav::write(&wav::Wav {
-        sample_rate: 0,
-        channels,
-        bits_per_sample: 16,
-        samples,
-        header,
-        trailer,
-    });
-    if crc32(&out) != crc {
-        return Err("CRC mismatch: decoded file is NOT identical to the original".into());
+    /// Call after the last frame: checks the CRC-32 of the whole restored
+    /// WAV file against the one stored by the encoder.
+    pub fn finish(&mut self) -> Result<u32, String> {
+        if self.start < self.info.frames as usize {
+            return Err("decoding is not finished".into());
+        }
+        let mut c = self.crc.clone();
+        c.update(&self.info.trailer);
+        let got = c.value();
+        if got != self.info.crc {
+            return Err("CRC mismatch: decoded file is NOT identical to the original".into());
+        }
+        Ok(got)
     }
+}
+
+pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut d = StreamDecoder::new(data)?;
+    let total = d.info.frames as usize * d.info.channels as usize;
+    let mut out = Vec::with_capacity(d.info.header.len() + 2 * total + d.info.trailer.len());
+    out.extend_from_slice(&d.info.header);
+    let mut buf = Vec::with_capacity(d.info.frame_size * d.info.channels as usize);
+    loop {
+        buf.clear();
+        if d.next_frame(&mut buf)? == 0 {
+            break;
+        }
+        for &s in &buf {
+            out.extend_from_slice(&(s as i16).to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&d.info.trailer);
+    d.finish()?;
     Ok(out)
 }
 
@@ -658,6 +772,30 @@ mod tests {
         let mut seed = 7;
         let s: Vec<i16> = (0..6 * 5000).map(|i| ((i as i64 / 6) * 3 + lcg(&mut seed) % 50) as i16).collect();
         roundtrip(&make_wav(6, &s, false, false));
+    }
+
+    #[test]
+    fn streaming_decoder() {
+        let s: Vec<i16> = (0..2 * 9000).map(|i| ((i as f64 / 7.0).sin() * 5000.0) as i16).collect();
+        let f = make_wav(2, &s, false, true);
+        let c = compress(&f).unwrap();
+        let mut d = StreamDecoder::new(&c).unwrap();
+        assert_eq!(d.info.sample_rate, 44100);
+        assert_eq!(d.info.frames, 9000);
+        assert!(d.finish().is_err(), "finish before the end must fail");
+        let mut got = vec![];
+        let mut sizes = vec![];
+        loop {
+            let n = d.next_frame(&mut got).unwrap();
+            if n == 0 {
+                break;
+            }
+            sizes.push(n);
+        }
+        assert_eq!(sizes, vec![FRAME, FRAME, 9000 - 2 * FRAME]);
+        assert!(got.iter().zip(&s).all(|(&a, &b)| a == b as i32) && got.len() == s.len());
+        assert_eq!(d.finish().unwrap(), crc32(&f));
+        assert!(d.bytes_read() <= c.len());
     }
 
     #[test]
