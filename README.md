@@ -39,10 +39,28 @@ cargo build --release
 cargo test --release
 mattu-audio c input.wav output.mau     # compress
 mattu-audio d output.mau restored.wav  # decompress (checks CRC-32 of the whole file)
-mattu-audio info input.wav             # show the WAV format
+mattu-audio play output.mau            # play while decoding
+mattu-audio info input.wav             # show the WAV format (or a .mau file's)
 ```
 
-Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC or MP3, convert it first: `ffmpeg -i song.flac -map 0:a -c:a pcm_s16le song.wav`. A player (`play`) comes later.
+Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC or MP3, convert it first: `ffmpeg -i song.flac -map 0:a -c:a pcm_s16le song.wav`.
+
+## Player
+
+Two ways to listen to a `.mau` file. Both start playing at once and decode while they play; neither writes a WAV to disk.
+
+**Browser:** open [`player/mattu-player.html`](player/mattu-player.html) (one self-contained file, works offline and from `file://`) and drop a `.mau` file on it. The decoder is this crate compiled to WebAssembly and runs in a Web Worker, about 13x faster than real time, so a song is fully decoded in a few seconds while it already plays. The page shows:
+
+- the waveform, painted as decoding moves along; click or drag to seek (seeking past the decoded part waits for the decoder);
+- a strip with the bitrate of every coded frame (how hard each part of the song was to compress);
+- size against the WAV, average bitrate, decoding speed;
+- the CRC-32 check at the end: **Bit-exact** means the decoded audio and WAV header are identical to the original file.
+
+Keys: Space play/pause, left/right arrows 5 s. Rebuild after codec changes with `sh player/build.sh` (needs `rustup target add wasm32-unknown-unknown`). `player/player.html` is the source; the build inlines `mattu_audio.wasm` into `mattu-player.html`. `sh player/build.sh demo.mau out.html` also inlines a demo track (make one with `tools/make_demo.py`); a `demo.mau` served next to the page works too.
+
+**Command line:** `mattu-audio play song.mau` streams the decoded WAV into `ffplay`, `aplay` or `paplay`, whichever is installed (on macOS it decodes to a temporary file for `afplay`). Set `MATTU_PLAYER` to use another program that reads a WAV on stdin, e.g. `MATTU_PLAYER="mpv -"`. The CRC is checked when decoding ends.
+
+Both use `codec::StreamDecoder`, which decodes one 4096-sample frame at a time and computes the CRC as it goes; `decompress` is built on it too. The format has no seek points yet, so the decoder always starts at the beginning: seeking is instant inside the decoded part.
 
 ## Results
 
@@ -56,7 +74,17 @@ Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the
 | drum_bass (admiralbob77) | 4,414,662 | 1,175,828 | 646,722 | 1,001,072 | 619,800 | 598,136 | 583,639 | **576,955** |
 | trumpet_mono (sorohanro) | 470,482 | 250,788 | 122,385 | 128,246 | 108,581 | 103,685 | 99,588 | **99,372** |
 
-Other lossless codecs on Loser (ffmpeg's encoders): **WavPack highest setting (`-compression_level 8`) 26,752,017 (68.0%)**, TTA 26,894,671 (68.3%). MATTU v5 is 1.6% smaller than WavPack. Monkey's Audio and OptimFROG were not available to test.
+Other lossless codecs (ffmpeg's encoders; WavPack at its highest setting, `-compression_level 8`):
+
+| File | TTA | WavPack | **MATTU v5** |
+|---|---|---|---|
+| **Loser** | 26,894,671 | 26,752,017 | **26,316,948** (1.6% smaller than WavPack) |
+| vibe_ace | 1,842,264 | 2,028,267 | **1,322,672** |
+| brahms_strings | 1,730,254 | 1,787,069 | **1,262,356** |
+| drum_bass | 780,430 | 845,887 | **576,955** |
+| trumpet_mono | 114,485 | 111,749 | **99,372** |
+
+Monkey's Audio and OptimFROG were not available to test.
 
 - The **Loser** row is the real benchmark: a true lossless CD source. Modern loud masters like this one are hard to compress; ~70% is normal for them.
 - The other four are Creative Commons tracks from [librosa's sample data](https://github.com/librosa/data). They were decoded from lossy Ogg files, and they are 22 kHz mono originals converted to 44.1 kHz stereo, so the two channels are identical and there is nothing above 11 kHz. That makes them unusually easy. Use them for quick checks, not as the headline number.

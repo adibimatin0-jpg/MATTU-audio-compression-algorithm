@@ -18,6 +18,13 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
 
 **On Loser the design is close to its limit:** in v5, 9 of 10 ideas were worse or within ±0.05% (README). The low bits and sign cost 1 bit each, i.e. they are the recording's noise.
 
+## Player (done)
+
+- `mattu-audio play file.mau`: streams to ffplay/aplay/paplay while decoding (afplay on macOS via a temp file).
+- `player/mattu-player.html`: browser player, decoder in WebAssembly (`src/wasm.rs`, ~63 kB), ~13x real time in a Web Worker.
+  Rebuild with `sh player/build.sh` after any codec change, or the page will reject new files.
+- `codec::StreamDecoder` decodes frame by frame with a running CRC; `decompress` uses it.
+
 ## Test files (git-ignored)
 
 - `data/loser.wav`: Loser (Tame Impala), from the user's CD-quality FLAC. Make it with
@@ -32,6 +39,6 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
 ## Next ideas, in order
 
 1. **More real test music** (other genres: acoustic, classical, electronic with exact loops). Loser alone can over-fit the tuning, and quieter music has more structure left to find.
-2. **Player** (`mattu-audio play`): decoding is ~20x real time, enough for streaming.
+2. **Seek points** for the player: reset the models every N frames (costs size; measure it) so playback can start in the middle of a long file without decoding from the start.
 3. Encoder speed: skip predictors that cannot win.
 4. Repetition prediction, only for music with exact loops (`tools/repetition_probe.py` first).

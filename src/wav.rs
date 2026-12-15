@@ -79,6 +79,22 @@ pub fn parse(bytes: &[u8]) -> Result<Wav, String> {
     Err("no data chunk".into())
 }
 
+/// Sample rate from the `fmt ` chunk of stored WAV header bytes.
+pub fn sample_rate_of_header(h: &[u8]) -> Option<u32> {
+    if h.len() < 12 || &h[0..4] != b"RIFF" {
+        return None;
+    }
+    let mut pos = 12;
+    while pos + 8 <= h.len() {
+        let size = u32_at(h, pos + 4) as usize;
+        if &h[pos..pos + 4] == b"fmt " && pos + 16 <= h.len() {
+            return Some(u32_at(h, pos + 12));
+        }
+        pos = pos.checked_add(8 + size + (size & 1))?;
+    }
+    None
+}
+
 /// Rebuild the original file bytes.
 pub fn write(w: &Wav) -> Vec<u8> {
     let mut out = Vec::with_capacity(w.header.len() + 2 * w.samples.len() + w.trailer.len());

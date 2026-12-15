@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MATTU Audio player</title>
+<meta name="claude:search" content="A browser player for .mau files made by the MATTU lossless audio codec. Open or drop a file and it decodes in WebAssembly while it plays, drawing the waveform and a bitrate strip as decoding moves along, then checks the CRC to prove the sound is bit-exact. Steel-grey control-panel look with a red playhead; a music player and codec inspector.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600&family=Inter:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#d5dbe0,#16191c);--panel:light-dark(#fff,#0d0f11);--ink:light-dark(#0d0f11,#eef1f3);
+--mute:light-dark(#5b646c,#97a1a9);--line:light-dark(#b9c1c8,#2b3136);--wave2:light-dark(#b7c0c7,#3a4249);
+--red:#e8251a;--ok:light-dark(#0d0f11,#eef1f3)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip;min-height:100vh}
+button,input{font:inherit;color:inherit}
+h1,h2,.big{font-family:"Inter Tight",Inter,system-ui,sans-serif;font-weight:600;letter-spacing:-.01em}
+.wrap{max-width:1240px;margin:0 auto;padding:0 clamp(16px,3vw,32px)}
+header{border-bottom:1px solid var(--line)}
+header .wrap{display:flex;align-items:center;gap:16px;min-height:64px;flex-wrap:wrap}
+.mark{font-family:"Inter Tight",Inter,sans-serif;font-weight:600;font-size:18px;margin-right:auto;display:flex;align-items:center;gap:10px}
+.mark i{display:inline-block;width:14px;height:14px;border-radius:50%;background:var(--red)}
+.mark span{color:var(--mute);font-weight:400;font-family:Inter,sans-serif;font-size:15px}
+.btn{min-height:44px;padding:0 18px;border-radius:22px;border:1px solid var(--ink);background:transparent;cursor:pointer;font-weight:500}
+.btn.solid{background:var(--ink);color:var(--bg)}
+.btn:hover{background:var(--ink);color:var(--bg)}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+#wave:focus-visible{outline-width:2px;outline-offset:6px}
+main.wrap{padding-top:36px;padding-bottom:48px}
+h1{font-size:clamp(30px,5vw,48px);line-height:1.05;margin:0 0 6px;overflow-wrap:anywhere}
+.meta{color:var(--mute);margin:0 0 20px;font-variant-numeric:tabular-nums}
+.stage{position:relative;background:var(--panel);border-radius:6px;padding:18px 18px 10px}
+#wave{display:block;width:100%;height:clamp(170px,36vh,360px);cursor:pointer;touch-action:none}
+#rate{display:block;width:100%;height:44px;margin-top:8px}
+.ratelab{display:flex;justify-content:space-between;gap:12px;font-size:13px;color:var(--mute);padding-top:4px;flex-wrap:wrap}
+#tip{position:absolute;top:8px;transform:translateX(-50%);background:var(--ink);color:var(--bg);font-size:13px;padding:3px 8px;border-radius:4px;pointer-events:none;white-space:nowrap;display:none;font-variant-numeric:tabular-nums}
+.drop{position:absolute;inset:0;display:none;place-items:center;text-align:center;border-radius:6px;padding:24px}
+.empty .drop{display:grid}.empty #wave,.empty #rate,.empty .ratelab{visibility:hidden}
+.drop p{margin:0 0 14px;color:var(--mute)}
+.drop strong{display:block;font:600 26px/1.1 "Inter Tight",sans-serif;color:var(--ink);margin-bottom:8px}
+body.dragging .stage{outline:3px dashed var(--red);outline-offset:4px}
+.transport{display:flex;align-items:center;gap:20px;padding:20px 0;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+#play{width:64px;height:64px;border-radius:50%;border:0;background:var(--red);color:#fff;cursor:pointer;display:grid;place-items:center;flex:none}
+#play:disabled{opacity:.4;cursor:default}
+#play svg{width:26px;height:26px;fill:currentColor}
+.time{font:600 30px/1 "Inter Tight",sans-serif;font-variant-numeric:tabular-nums}
+.time span{color:var(--mute)}
+#state{color:var(--mute);font-size:15px}
+#state.warn{color:var(--red);font-weight:600}
+.vol{margin-left:auto;display:flex;align-items:center;gap:10px;color:var(--mute);font-size:15px}
+input[type=range]{accent-color:var(--red);width:140px;height:44px}
+.read{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:8px}
+.read section{padding:20px 20px 4px 0;border-right:1px solid var(--line)}
+.read section+section{padding-left:20px}
+.read section:last-child{border-right:0}
+.read h2{font:500 14px/1.3 Inter,sans-serif;color:var(--mute);margin:0 0 6px}
+.big{font-size:clamp(30px,4vw,44px);line-height:1.05;font-variant-numeric:tabular-nums}
+.read p{margin:6px 0 0;color:var(--mute);font-size:14px;font-variant-numeric:tabular-nums}
+.bar{height:10px;background:var(--wave2);border-radius:5px;margin-top:12px;overflow:hidden}
+.bar b{display:block;height:100%;background:var(--ink);width:0;transition:width .4s}
+#verify.bad{color:var(--red)}
+.keys{color:var(--mute);font-size:14px;margin-top:28px}
+kbd{font:inherit;border:1px solid var(--line);border-radius:4px;padding:0 6px;background:var(--panel)}
+@media(max-width:860px){.read{grid-template-columns:repeat(2,minmax(0,1fr))}.read section:nth-child(2){border-right:0}.read section:nth-child(3){padding-left:0}}
+@media(max-width:520px){.vol{margin-left:0;width:100%}.time{font-size:24px}.read section{padding-right:10px}.read section+section{padding-left:10px}.read section:nth-child(3){padding-left:0}}
+@media(prefers-reduced-motion:reduce){.bar b{transition:none}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="mark"><i></i>MATTU Audio <span>lossless player</span></div>
+  <button class="btn" id="demo" hidden>Play demo</button>
+  <button class="btn solid" id="open">Open .mau file</button>
+  <input type="file" id="file" accept=".mau" hidden>
+</div></header>
+
+<main class="wrap">
+  <h1 id="title">No file open</h1>
+  <p class="meta" id="meta">Open or drop a file compressed with <code>mattu-audio c</code>.</p>
+
+  <div class="stage empty" id="stage">
+    <canvas id="wave" tabindex="0" role="slider" aria-label="Playback position" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
+    <canvas id="rate" aria-hidden="true"></canvas>
+    <div class="ratelab"><span id="ratelab">Bitrate of each coded frame</span><span id="ratenow"></span></div>
+    <div id="tip"></div>
+    <div class="drop"><div>
+      <strong>Drop a .mau file here</strong>
+      <p>It plays while it decodes. Nothing leaves your browser.</p>
+      <button class="btn solid" id="open2">Choose a file</button>
+    </div></div>
+  </div>
+
+  <div class="transport">
+    <button id="play" aria-label="Play" disabled><svg viewBox="0 0 24 24" id="icon"><path d="M7 4l14 8-14 8z"/></svg></button>
+    <div class="time" id="time">0:00 <span>/ 0:00</span></div>
+    <div id="state"></div>
+    <label class="vol">Volume <input type="range" id="vol" min="0" max="1" step="0.01" value="0.9"></label>
+  </div>
+
+  <div class="read">
+    <section><h2>Size</h2><div class="big" id="ratio">–</div><div class="bar"><b id="ratiobar"></b></div><p id="sizes">of the original WAV</p></section>
+    <section><h2>Bitrate</h2><div class="big" id="kbps">–</div><p id="kbpsvs">kbps</p></section>
+    <section><h2>Decoding speed</h2><div class="big" id="speed">–</div><p id="progress">in WebAssembly, in a worker</p></section>
+    <section><h2>Integrity</h2><div class="big" id="verify">–</div><p id="crc">CRC-32 of the whole WAV, checked at the end</p></section>
+  </div>
+
+  <p class="keys"><kbd>Space</kbd> play or pause · <kbd>←</kbd> <kbd>→</kbd> 5 s · click or drag the waveform to seek</p>
+</main>
+
+<script type="application/octet-stream" id="wasm-b64">__WASM_BASE64__</script>
+<script type="application/octet-stream" id="demo-b64">__DEMO_BASE64__</script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const WORKER = `
+onmessage = async e => {
+  const { wasm, file } = e.data;
+  const w = (await WebAssembly.instantiate(wasm, {})).instance.exports;
+  const err = () => new TextDecoder().decode(new Uint8Array(w.memory.buffer, w.mau_error_ptr(), w.mau_error_len()));
+  const bytes = new Uint8Array(file);
+  const p = w.mau_alloc(bytes.length);
+  new Uint8Array(w.memory.buffer, p, bytes.length).set(bytes);
+  if (w.mau_open(p, bytes.length) !== 0) { postMessage({ type: 'error', msg: err() }); return; }
+  const ch = w.mau_channels();
+  postMessage({ type: 'meta', ch, rate: w.mau_sample_rate(), frames: w.mau_frames(),
+    frameSize: w.mau_frame_size(), crc: w.mau_crc_expected(),
+    extra: w.mau_header_len() + w.mau_trailer_len() });
+  const t0 = performance.now();
+  let at = 0;
+  for (;;) {
+    const n = w.mau_decode(4);
+    if (n < 0) { postMessage({ type: 'error', msg: err() }); return; }
+    if (n === 0) break;
+    const pcm = new Int16Array(w.memory.buffer, w.mau_out_ptr(), n * ch).slice();
+    const fb = new Uint32Array(w.memory.buffer, w.mau_frame_bytes_ptr(), w.mau_frame_bytes_len()).slice();
+    postMessage({ type: 'chunk', at, n, pcm, fb, ms: performance.now() - t0 }, [pcm.buffer, fb.buffer]);
+    at += n;
+  }
+  const ok = w.mau_finish();
+  postMessage({ type: 'done', ok, msg: ok ? '' : err(), ms: performance.now() - t0 });
+  w.mau_close();
+};`;
+const workerUrl = URL.createObjectURL(new Blob([WORKER], { type: 'text/javascript' }));
+
+// WebAssembly decoder: inlined by player/build.sh, or fetched next to the page.
+let wasmBytes = null;
+async function getWasm() {
+  if (wasmBytes) return wasmBytes;
+  const b64 = $('wasm-b64').textContent.trim();
+  if (b64 && !b64.startsWith('__')) {
+    wasmBytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
+  } else {
+    const r = await fetch('mattu_audio.wasm');
+    if (!r.ok) throw new Error('decoder (mattu_audio.wasm) not found');
+    wasmBytes = await r.arrayBuffer();
+  }
+  return wasmBytes;
+}
+
+// ---------------------------------------------------------------- state
+const BINS = 2400;
+let worker = null, T = null; // T: the open track
+let ctx = null, gain = null, sources = [];
+let playing = false, waiting = false, pos = 0, startFrame = 0, t0 = 0, nextFrame = 0;
+
+function fmt(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+function mb(b) { return b >= 1e6 ? (b / 1e6).toFixed(b >= 1e8 ? 0 : 2) + ' MB' : (b / 1e3).toFixed(0) + ' kB'; }
+function num(n) { return Math.round(n).toLocaleString('en-US'); }
+
+async function load(buf, name, autoplay = false) {
+  stop(); if (worker) worker.terminate();
+  T = { name, size: buf.byteLength, ch: 0, rate: 0, frames: 0, decoded: 0, pcm: null, autoplay,
+        peaks: new Float32Array(BINS), fb: [], frameSize: 4096, done: false, ok: null, ms: 0 };
+  pos = 0; waiting = false;
+  $('title').textContent = name;
+  $('meta').textContent = 'Opening…';
+  $('stage').classList.remove('empty');
+  setVerify('–', 'CRC-32 of the whole WAV, checked at the end', false);
+  ['ratio','kbps','speed'].forEach(id => $(id).textContent = '–');
+  let wasm;
+  try { wasm = await getWasm(); } catch (e) { return fail(e.message); }
+  worker = new Worker(workerUrl);
+  worker.onmessage = onWorker;
+  worker.onerror = e => fail(e.message || 'decoder crashed');
+  worker.postMessage({ wasm, file: buf }, [buf]);
+}
+
+function fail(msg) {
+  $('meta').textContent = 'Cannot play this file: ' + msg;
+  $('state').textContent = ''; $('play').disabled = true;
+  if (T && !T.frames) $('stage').classList.add('empty');
+  setVerify('Error', msg, true);
+  draw();
+}
+
+function setVerify(big, small, bad) {
+  $('verify').textContent = big; $('crc').textContent = small;
+  $('verify').classList.toggle('bad', bad);
+}
+
+function onWorker(e) {
+  const m = e.data;
+  if (m.type === 'error') return fail(m.msg);
+  if (m.type === 'meta') {
+    Object.assign(T, { ch: m.ch, rate: m.rate || 44100, frames: m.frames, frameSize: m.frameSize, crc: m.crc });
+    T.pcm = new Int16Array(m.frames * m.ch);
+    T.wav = m.extra + 2 * m.frames * m.ch;
+    const secs = T.frames / T.rate;
+    const chs = T.ch === 1 ? 'mono' : T.ch === 2 ? 'stereo' : T.ch + ' channels';
+    $('meta').textContent = `${fmt(secs)} · ${(T.rate / 1000).toLocaleString('en-US')} kHz · 16-bit ${chs} · ${mb(T.size)}`;
+    const r = T.size / T.wav;
+    $('ratio').textContent = (100 * r).toFixed(1) + '%';
+    $('ratiobar').style.width = (100 * r).toFixed(1) + '%';
+    $('sizes').textContent = `${mb(T.size)} of ${mb(T.wav)} WAV`;
+    const raw = T.rate * T.ch * 16 / 1000;
+    $('kbps').textContent = secs > 0 ? num(T.size * 8 / secs / 1000) + ' kbps' : '–';
+    $('kbpsvs').textContent = `against ${num(raw)} kbps uncompressed`;
+    $('wave').setAttribute('aria-valuemax', Math.floor(secs));
+    $('play').disabled = T.frames === 0;
+    setVerify('Checking', 'CRC-32 of the whole WAV, checked when decoding ends', false);
+    resize();
+    if (T.autoplay) play(); // waits for the first second of audio
+  }
+  if (m.type === 'chunk') {
+    T.pcm.set(m.pcm, m.at * T.ch);
+    addPeaks(m.pcm, m.at, m.n);
+    for (const b of m.fb) T.fb.push(b);
+    T.decoded = m.at + m.n;
+    T.ms = m.ms;
+    const pct = T.decoded / T.frames;
+    $('progress').textContent = `faster than real time · ${(100 * pct).toFixed(0)}% decoded`;
+    $('speed').textContent = (T.decoded / T.rate / (m.ms / 1000)).toFixed(1) + '×';
+    if (waiting && T.decoded >= Math.min(T.frames, pos + T.rate)) { waiting = false; play(); }
+    pump(); draw();
+  }
+  if (m.type === 'done') {
+    T.done = true; T.ok = !!m.ok;
+    const secs = T.frames / T.rate;
+    $('speed').textContent = m.ms > 0 ? (secs / (m.ms / 1000)).toFixed(1) + '×' : '–';
+    $('progress').textContent = `faster than real time · ${fmt(secs)} decoded in ${(m.ms / 1000).toFixed(1)} s`;
+    if (m.ok) setVerify('Bit-exact', `CRC-32 ${(T.crc >>> 0).toString(16).padStart(8, '0')} matches the original WAV`, false);
+    else setVerify('Mismatch', m.msg, true);
+    if (waiting) { waiting = false; play(); }
+    draw();
+  }
+}
+
+function addPeaks(pcm, at, n) {
+  const ch = T.ch, f = T.frames, pk = T.peaks;
+  for (let i = 0; i < n; i++) {
+    let m = 0;
+    for (let c = 0; c < ch; c++) { const v = Math.abs(pcm[i * ch + c]); if (v > m) m = v; }
+    const b = Math.floor((at + i) * BINS / f);
+    if (m > pk[b]) pk[b] = m;
+  }
+}
+
+// ---------------------------------------------------------------- audio
+function ensureCtx() {
+  if (ctx && ctx.sampleRate === T.rate) return;
+  if (ctx) ctx.close();
+  try { ctx = new AudioContext({ sampleRate: T.rate }); } catch { ctx = new AudioContext(); }
+  gain = ctx.createGain(); gain.gain.value = +$('vol').value; gain.connect(ctx.destination);
+}
+
+function head() {
+  if (!playing) return pos;
+  return Math.min(T.frames, Math.max(startFrame, startFrame + (ctx.currentTime - t0) * T.rate));
+}
+
+function play() {
+  if (!T || !T.frames) return;
+  ensureCtx();
+  ctx.resume().catch(() => {});
+  if (pos >= T.frames) pos = 0;
+  if (T.decoded <= pos && !T.done) { waiting = true; setState(); return; }
+  playing = true; startFrame = nextFrame = Math.floor(pos); t0 = ctx.currentTime + 0.06;
+  pump(); setState(); loop();
+}
+
+function stop() {
+  if (playing) pos = head();
+  playing = false;
+  for (const s of sources) { try { s.stop(); } catch {} }
+  sources = [];
+}
+
+function pause() { stop(); waiting = false; setState(); draw(); }
+
+function pump() {
+  if (!playing) return;
+  const now = head();
+  if (now >= T.frames - 1) { stop(); pos = T.frames; setState(); return; }
+  const chunk = Math.round(T.rate / 2);
+  while (nextFrame < T.frames && nextFrame - now < 2 * T.rate) {
+    const end = Math.min(nextFrame + chunk, T.decoded, T.frames);
+    if (end <= nextFrame) break;
+    schedule(nextFrame, end);
+    nextFrame = end;
+  }
+  // caught up with the decoder: wait for more audio
+  if (nextFrame < T.frames && nextFrame - now < 0.05 * T.rate && T.decoded <= nextFrame) {
+    stop(); pos = nextFrame; waiting = true; setState();
+  }
+}
+
+function schedule(a, b) {
+  const ch = T.ch, n = b - a, buf = ctx.createBuffer(ch, n, T.rate), pcm = T.pcm;
+  for (let c = 0; c < ch; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0, j = a * ch + c; i < n; i++, j += ch) d[i] = pcm[j] / 32768;
+  }
+  const s = ctx.createBufferSource();
+  s.buffer = buf; s.connect(gain);
+  s.start(t0 + (a - startFrame) / T.rate);
+  s.onended = () => { sources = sources.filter(x => x !== s); };
+  sources.push(s);
+}
+
+function seek(frame) {
+  if (!T || !T.frames) return;
+  const was = playing || waiting;
+  stop(); waiting = false;
+  pos = Math.max(0, Math.min(T.frames - 1, Math.floor(frame)));
+  if (was) play(); else { setState(); draw(); }
+}
+
+function setState() {
+  const on = playing || waiting;
+  $('play').setAttribute('aria-label', on ? 'Pause' : 'Play');
+  $('icon').innerHTML = on ? '<path d="M6 4h4v16H6zM14 4h4v16h-4z"/>' : '<path d="M7 4l14 8-14 8z"/>';
+  const st = $('state');
+  st.className = '';
+  st.textContent = waiting ? 'Waiting for the decoder…' : '';
+}
+
+function loop() {
+  pump(); draw();
+  if (playing || waiting || (T && !T.done)) requestAnimationFrame(loop);
+}
+
+// ---------------------------------------------------------------- drawing
+const wave = $('wave'), rate = $('rate');
+function resize() {
+  const d = devicePixelRatio || 1;
+  for (const c of [wave, rate]) { c.width = Math.round(c.clientWidth * d); c.height = Math.round(c.clientHeight * d); }
+  draw();
+}
+const ro = new ResizeObserver(resize); ro.observe(wave);
+
+// Canvas needs real colours: resolve the theme's light-dark() variables.
+const probe = document.createElement('i');
+probe.hidden = true; document.body.append(probe);
+function css(v) { probe.style.color = `var(${v})`; return getComputedStyle(probe).color; }
+
+function draw() {
+  const g = wave.getContext('2d'), W = wave.width, H = wave.height, d = devicePixelRatio || 1;
+  g.clearRect(0, 0, W, H);
+  if (!T || !T.frames) return;
+  const ink = css('--ink'), dim = css('--wave2'), red = css('--red'), line = css('--line');
+  const now = head();
+  $('time').innerHTML = `${fmt(now / T.rate)} <span>/ ${fmt(T.frames / T.rate)}</span>`;
+  wave.setAttribute('aria-valuenow', Math.floor(now / T.rate));
+  wave.setAttribute('aria-valuetext', fmt(now / T.rate));
+  const step = 3 * d, bw = 2 * d, cols = Math.floor(W / step), mid = H / 2;
+  const doneX = T.decoded / T.frames * W, playX = now / T.frames * W;
+  g.fillStyle = line; g.fillRect(doneX, mid - d / 2, W - doneX, d);
+  for (let x = 0; x < cols; x++) {
+    const px = x * step;
+    if (px >= doneX) break;
+    const b0 = Math.floor(x * BINS / cols), b1 = Math.max(b0 + 1, Math.floor((x + 1) * BINS / cols));
+    let m = 0;
+    for (let b = b0; b < b1; b++) if (T.peaks[b] > m) m = T.peaks[b];
+    const h = Math.max(d, Math.sqrt(m / 32768) * (H - 4 * d));
+    g.fillStyle = px + bw <= playX ? ink : dim;
+    g.fillRect(px, mid - h / 2, bw, h);
+  }
+  if (!T.done) {
+    g.fillStyle = ink; g.font = `${13 * d}px Inter, sans-serif`;
+    const label = 'decoding', tw = g.measureText(label).width;
+    g.fillText(label, Math.min(doneX + 6 * d, W - tw - 2 * d), 14 * d);
+  }
+  g.fillStyle = red; g.fillRect(Math.min(playX, W - 2 * d), 0, 2 * d, H);
+
+  // bitrate strip
+  const r = rate.getContext('2d'), RW = rate.width, RH = rate.height;
+  r.clearRect(0, 0, RW, RH);
+  r.fillStyle = dim; r.fillRect(0, 0, RW, d);
+  const n = T.fb.length, total = Math.ceil(T.frames / T.frameSize);
+  if (!n) return;
+  // scale: the busiest frame so far fills the strip
+  let peak = 1;
+  for (let f = 0; f < n; f++) if (T.fb[f] > peak) peak = T.fb[f];
+  const kb = b => b * 8 / (T.frameSize / T.rate) / 1000, rcols = Math.floor(RW / step);
+  $('ratelab').textContent = `Bitrate of each ${Math.round(1000 * T.frameSize / T.rate)} ms coded frame · top ${num(kb(peak))} kbps`;
+  for (let x = 0; x < rcols; x++) {
+    const f0 = Math.floor(x * total / rcols), f1 = Math.max(f0 + 1, Math.floor((x + 1) * total / rcols));
+    if (f0 >= n) break;
+    let s = 0, k = 0;
+    for (let f = f0; f < Math.min(f1, n); f++) { s += T.fb[f]; k++; }
+    const h = Math.max(d, s / k / peak * (RH - 2 * d));
+    r.fillStyle = x * step + bw <= playX / W * RW ? ink : dim;
+    r.fillRect(x * step, RH - h, bw, h);
+  }
+  const fi = Math.min(n - 1, Math.floor(now / T.frameSize));
+  $('ratenow').textContent = `now ${num(kb(T.fb[fi]))} kbps`;
+}
+
+// ---------------------------------------------------------------- input
+function frameAt(ev) {
+  const b = wave.getBoundingClientRect();
+  return Math.max(0, Math.min(1, (ev.clientX - b.left) / b.width)) * T.frames;
+}
+let dragging = false;
+wave.addEventListener('pointerdown', e => { if (!T || !T.frames) return; dragging = true; wave.setPointerCapture(e.pointerId); seek(frameAt(e)); });
+wave.addEventListener('pointermove', e => {
+  const tip = $('tip');
+  if (!T || !T.frames) return;
+  const f = frameAt(e), b = wave.getBoundingClientRect(), sb = $('stage').getBoundingClientRect();
+  tip.style.display = 'block';
+  tip.style.left = Math.max(40, Math.min(sb.width - 40, e.clientX - sb.left)) + 'px';
+  tip.textContent = fmt(f / T.rate) + (f > T.decoded ? ' · not decoded yet' : '');
+  if (dragging) seek(f);
+});
+wave.addEventListener('pointerup', () => { dragging = false; });
+wave.addEventListener('pointerleave', () => { $('tip').style.display = 'none'; });
+
+function toggle() { if (playing || waiting) pause(); else play(); }
+$('play').addEventListener('click', toggle);
+$('vol').addEventListener('input', e => { if (gain) gain.gain.value = +e.target.value; });
+document.addEventListener('keydown', e => {
+  if (!T || !T.frames || e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON' && e.key === ' ') return;
+  if (e.key === ' ') { e.preventDefault(); toggle(); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); seek(head() + 5 * T.rate); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); seek(head() - 5 * T.rate); }
+  else if (e.key === 'Home') { e.preventDefault(); seek(0); }
+});
+
+async function openFile(f) {
+  if (!f) return;
+  load(await f.arrayBuffer(), f.name.replace(/\.mau$/i, ''));
+}
+$('open').addEventListener('click', () => $('file').click());
+$('open2').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', e => { openFile(e.target.files[0]); e.target.value = ''; });
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
+addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('dragging'); openFile(e.dataTransfer.files[0]); });
+
+// Optional demo track (made by tools/make_demo.py): inlined by
+// `build.sh demo.mau`, or a demo.mau next to the page.
+async function demo(autoplay) {
+  try {
+    let buf;
+    const b64 = $('demo-b64').textContent.trim();
+    if (b64 && !b64.startsWith('__')) buf = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
+    else {
+      if (location.protocol === 'file:') return false;
+      const r = await fetch('demo.mau');
+      if (!r.ok) return false;
+      buf = await r.arrayBuffer();
+    }
+    await load(buf, 'Demo loop, synthesized', autoplay);
+    return true;
+  } catch { return false; }
+}
+$('demo').addEventListener('click', () => demo(true));
+demo(false).then(ok => { $('demo').hidden = !ok; });
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+}
+</script>
+</body>
+</html>
