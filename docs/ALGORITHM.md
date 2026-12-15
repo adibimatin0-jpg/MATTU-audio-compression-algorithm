@@ -49,7 +49,7 @@ Map to unsigned (as built in v1) for coding: `u = (e << 1) ^ (e >> 31)` (zig-zag
 
 **Baseline: Rice coding** (FLAC style, built in v1). The parameter `k` is picked per partition. Simple and fast, and it gives a reference number to beat.
 
-**Main coder: context mixing + binary arithmetic coding** (from MATTU text):
+**Main coder: context mixing + binary arithmetic coding** (from MATTU text, built in v3, see `src/model.rs`):
 
 - Split each residual into *bucket* (roughly log2 of |e|, coded with a binary tree) + *low bits*.
 - The bucket bits are predicted from contexts such as:
@@ -82,6 +82,6 @@ Decoding at the speed of the MATTU text coder (~1 MB/s) is about 5× faster than
 1. WAV reader/writer with byte-identical round trip. ✅
 2. Fixed predictor + Rice coding → first real `.mau` and a first size number. ✅ v1: 71.6% on Loser (FLAC -8: 69.2%)
 3. Stereo modes + LPC → should be near FLAC. ✅ v2: 68.8% on Loser, beats FLAC -8 (69.2%) on every test file
-4. Replace Rice with the context-mixing arithmetic coder.
+4. Replace Rice with the context-mixing arithmetic coder. ✅ v3: 68.45% on Loser (-1.1% vs FLAC -8)
 5. Cascaded LMS filters + mixing → aim past FLAC, toward OptimFROG.
 6. Streaming player.

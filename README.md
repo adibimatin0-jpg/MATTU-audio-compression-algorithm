@@ -48,13 +48,13 @@ Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC o
 
 Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the original WAV.
 
-| File | WAV | xz -9e | FLAC -8 | MATTU v1 | **MATTU v2** |
-|---|---|---|---|---|---|
-| **Loser (Tame Impala), CD rip, 3:43** | 39,349,762 | 37,457,276 (95.2%) | 27,247,707 (69.2%) | 28,168,337 (71.6%) | **27,085,942 (68.8%)** |
-| vibe_ace (Kevin MacLeod) | 10,841,422 | 3,343,504 | 1,513,417 | 2,221,913 | **1,439,521** |
-| brahms_strings | 8,087,118 | 2,842,272 | 1,410,449 | 2,206,062 | **1,360,883** |
-| drum_bass (admiralbob77) | 4,414,662 | 1,175,828 | 646,722 | 1,001,072 | **619,800** |
-| trumpet_mono (sorohanro) | 470,482 | 250,788 | 122,385 | 128,246 | **108,581** |
+| File | WAV | xz -9e | FLAC -8 | MATTU v1 | MATTU v2 | **MATTU v3** |
+|---|---|---|---|---|---|---|
+| **Loser (Tame Impala), CD rip, 3:43** | 39,349,762 | 37,457,276 (95.2%) | 27,247,707 (69.2%) | 28,168,337 (71.6%) | 27,085,942 (68.8%) | **26,936,744 (68.5%)** |
+| vibe_ace (Kevin MacLeod) | 10,841,422 | 3,343,504 | 1,513,417 | 2,221,913 | 1,439,521 | **1,372,678** |
+| brahms_strings | 8,087,118 | 2,842,272 | 1,410,449 | 2,206,062 | 1,360,883 | **1,332,596** |
+| drum_bass (admiralbob77) | 4,414,662 | 1,175,828 | 646,722 | 1,001,072 | 619,800 | **598,136** |
+| trumpet_mono (sorohanro) | 470,482 | 250,788 | 122,385 | 128,246 | 108,581 | **103,685** |
 
 - The **Loser** row is the real benchmark: a true lossless CD source. Modern loud masters like this one are hard to compress; ~70% is normal for them.
 - The other four are Creative Commons tracks from [librosa's sample data](https://github.com/librosa/data). They were decoded from lossy Ogg files, and they are 22 kHz mono originals converted to 44.1 kHz stereo, so the two channels are identical and there is nothing above 11 kHz. That makes them unusually easy. Use them for quick checks, not as the headline number.
@@ -66,6 +66,11 @@ Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the
 - **v2 (2026-12-15)**, format `MAU2` (v1 files no longer decode): LPC predictor, order 1-32, chosen per channel per frame by trying every order. Coefficients from a Tukey(0.5)-windowed autocorrelation (Levinson-Durbin), quantized to 15 bits and stored in the frame; prediction is integer only. Prediction continues across frames using the previous frame's last 32 samples (no warm-up samples). A Rice parameter of 31 marks an all-zero partition (silence, identical channels). **Beats FLAC -8 on every file: -0.6% on Loser.** Speed on Loser: compress 18 s (12x real time), decompress 0.75 s (~300x real time).
 
   Tried on vibe_ace and not kept: 12-bit coefficients (-0.2%), trying both 12 and 15 bits (-0.2%, 2x slower), three windows (-0.2%, 3x slower). Orders only up to 12 (like FLAC -8): +1.7%. Try settings with `cargo run --release --example tune -- file.wav`.
+- **v3 (2026-12-15)**, format `MAU3` (older files no longer decode): Rice coding replaced by a context-mixing model and a binary arithmetic coder (integer only). Each residual is split into a size bucket (6 binary decisions down a tree) and the bits below its top bit. The bucket bits are predicted by 5 context models: fast residual energy, slow residual energy, both together, the previous two buckets, and the other channel's bucket at the same moment. A mixer (one weight set per tree node) and an APM combine them. **Loser: -0.55% vs v2, -1.1% vs FLAC -8.** Speed on Loser: compress 25 s, decompress 7.6 s (~29x real time).
+
+  Why the gain is small: Loser still needs ~11 bits per sample after prediction, and most of those are noise that no coder can predict. The coder can only fix how well the size of each residual is guessed, and Rice already did that fairly well. Larger gains have to come from better prediction (step 5).
+
+  Tried on a 60 s clip of Loser and not kept: half-bit energy steps (+0.03%), counter limits 60/127 (no change), faster or slower energy averages (no gain). Kept: mixer learning rate 1 instead of 6, and weight sets per tree node (-0.2% together).
 
 ## Rules
 

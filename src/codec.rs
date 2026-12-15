@@ -1,10 +1,11 @@
-//! MAU2: FLAC-style codec with LPC.
+//! MAU3: LPC prediction + context-mixing residual coder.
 //!
 //! Per frame of `FRAME` samples per channel:
 //! - stereo: pick the cheapest of L/R, L/S, R/S, M/S;
 //! - per channel: pick the cheapest predictor: fixed polynomial (order 0-4)
 //!   or LPC (order 1-32, quantized coefficients stored in the frame);
-//! - code the residuals with partitioned Rice codes.
+//! - code the residuals with the context-mixing model (`model.rs`) and a
+//!   binary arithmetic coder. (Rice cost is still used to choose predictors.)
 //!
 //! Prediction continues across frames: the first samples of a frame are
 //! predicted from the end of the previous frame (converted to the frame's
@@ -17,12 +18,13 @@
 //! The original header and trailer bytes are stored, and a CRC-32 of the
 //! whole original file is checked after decoding.
 
-use crate::bits::{BitReader, BitWriter};
+use crate::cm::{Coder, Decoder, Encoder};
+use crate::model::{bucket, ResidualModel};
 use crate::crc::crc32;
 use crate::wav;
 
-pub const MAGIC: &[u8; 4] = b"MAU2";
-pub const VERSION: u8 = 2;
+pub const MAGIC: &[u8; 4] = b"MAU3";
+pub const VERSION: u8 = 3;
 pub const FRAME: usize = 4096;
 /// Samples of history carried from the previous frame.
 const HIST: usize = 32;
@@ -192,32 +194,23 @@ fn best_k(sum: u64, len: usize) -> (u64, u32) {
     best
 }
 
-struct RicePlan {
-    bits: u64,
-    porder: u32,
-    ks: Vec<u32>,
-}
-
-fn plan_rice(u: &[u64]) -> RicePlan {
+/// Estimated Rice-coded size in bits (best partitioning). Used only to
+/// choose between predictors; the residuals are coded by the CM model.
+fn rice_bits(u: &[u64]) -> u64 {
     let n = u.len();
-    let mut best = RicePlan { bits: u64::MAX, porder: 0, ks: vec![] };
+    let mut best = u64::MAX;
     for porder in 0..=MAX_PORDER {
         let parts = 1usize << porder;
         if porder > 0 && n / parts < MIN_PARTITION {
             break;
         }
         let mut bits = 4u64;
-        let mut ks = Vec::with_capacity(parts);
         for i in 0..parts {
             let (a, b) = part_bounds(n, porder, i);
             let sum: u64 = u[a..b].iter().sum();
-            let (pb, k) = best_k(sum, b - a);
-            bits += pb;
-            ks.push(k);
+            bits += best_k(sum, b - a).0;
         }
-        if bits < best.bits {
-            best = RicePlan { bits, porder, ks };
-        }
+        best = best.min(bits);
     }
     best
 }
@@ -228,7 +221,6 @@ struct ChannelPlan {
     bits: u64,
     pred: Predictor,
     res: Vec<u64>,
-    rice: RicePlan,
 }
 
 fn header_bits(p: &Predictor) -> u64 {
@@ -259,10 +251,9 @@ fn plan_channel(x: &[i64], h: usize, s: &Settings) -> ChannelPlan {
     let mut best: Option<ChannelPlan> = None;
     let mut consider = |pred: Predictor| {
         let res = residuals(x, h, &pred);
-        let rice = plan_rice(&res);
-        let bits = rice.bits + header_bits(&pred);
+        let bits = rice_bits(&res) + header_bits(&pred);
         if best.as_ref().is_none_or(|b| bits < b.bits) {
-            best = Some(ChannelPlan { bits, pred, res, rice });
+            best = Some(ChannelPlan { bits, pred, res });
         }
     };
     for o in 0..=MAX_FIXED {
@@ -286,74 +277,64 @@ fn plan_channel(x: &[i64], h: usize, s: &Settings) -> ChannelPlan {
     best.unwrap()
 }
 
-fn write_channel(w: &mut BitWriter, p: &ChannelPlan) {
-    match &p.pred {
-        Predictor::Fixed(o) => w.put(*o as u64, 3),
-        Predictor::Lpc { coefs, qbits, shift } => {
-            w.put(LPC_KIND, 3);
-            w.put(coefs.len() as u64 - 1, 5);
-            w.put(*qbits as u64 - 1, 4);
-            w.put(*shift as u64, 5);
-            for &c in coefs {
-                w.put(c as u32 as u64, *qbits);
-            }
-        }
+fn code_pred_header<C: Coder>(c: &mut C, p: Option<&Predictor>) -> Result<Predictor, String> {
+    let kind = c.raw(match p {
+        Some(Predictor::Fixed(o)) => *o as u64,
+        Some(Predictor::Lpc { .. }) => LPC_KIND,
+        None => 0,
+    }, 3);
+    if kind <= MAX_FIXED as u64 {
+        return Ok(Predictor::Fixed(kind as usize));
     }
-    w.put(p.rice.porder as u64, 4);
-    let n = p.res.len();
-    for (i, &k) in p.rice.ks.iter().enumerate() {
-        let (a, b) = part_bounds(n, p.rice.porder, i);
-        w.put(k as u64, 5);
-        if k == ZERO_K {
-            continue;
-        }
-        for &u in &p.res[a..b] {
-            w.put_unary(u >> k);
-            w.put(u, k);
-        }
+    if kind != LPC_KIND {
+        return Err("corrupt frame header".into());
+    }
+    let (ec, eq, es) = match p {
+        Some(Predictor::Lpc { coefs, qbits, shift }) => (coefs.clone(), *qbits, *shift),
+        _ => (vec![], 1, 0),
+    };
+    let order = c.raw(ec.len().saturating_sub(1) as u64, 5) as usize + 1;
+    let qbits = c.raw(eq as u64 - 1, 4) as u32 + 1;
+    let shift = c.raw(es as u64, 5) as u32;
+    let mut coefs = Vec::with_capacity(order);
+    for i in 0..order {
+        let v = c.raw(ec.get(i).map_or(0, |&x| x as u32 as u64), qbits);
+        coefs.push((((v << (64 - qbits)) as i64) >> (64 - qbits)) as i32);
+    }
+    Ok(Predictor::Lpc { coefs, qbits, shift })
+}
+
+fn write_channel(e: &mut Encoder, m: &mut ResidualModel, slot: usize, p: &ChannelPlan, other: &[usize]) {
+    code_pred_header(e, Some(&p.pred)).unwrap();
+    for (j, &u) in p.res.iter().enumerate() {
+        m.code(e, slot, u, other.get(j).copied().unwrap_or(0));
     }
 }
 
 /// Decode `n` samples into `x[h..h+n]`; `x[..h]` holds the history.
-fn read_channel(r: &mut BitReader, x: &mut Vec<i64>, h: usize, n: usize) -> Result<(), String> {
-    let kind = r.get(3)?;
-    let pred = if kind <= MAX_FIXED as u64 {
-        Predictor::Fixed(kind as usize)
-    } else if kind == LPC_KIND {
-        let order = r.get(5)? as usize + 1;
-        let qbits = r.get(4)? as u32 + 1;
-        let shift = r.get(5)? as u32;
-        let mut coefs = Vec::with_capacity(order);
-        for _ in 0..order {
-            let v = r.get(qbits)?;
-            // sign-extend
-            let c = ((v << (64 - qbits)) as i64) >> (64 - qbits);
-            coefs.push(c as i32);
-        }
-        Predictor::Lpc { coefs, qbits, shift }
-    } else {
-        return Err("corrupt frame header".into());
-    };
-    let porder = r.get(4)? as u32;
-    if porder > MAX_PORDER {
-        return Err("corrupt frame header".into());
-    }
+/// Returns the residual buckets (context for the second channel).
+fn read_channel(
+    d: &mut Decoder,
+    m: &mut ResidualModel,
+    slot: usize,
+    x: &mut Vec<i64>,
+    h: usize,
+    n: usize,
+    other: &[usize],
+) -> Result<Vec<usize>, String> {
+    let pred = code_pred_header(d, None)?;
     x.truncate(h);
     x.resize(h + n, 0);
-    for i in 0..(1usize << porder) {
-        let (a, b) = part_bounds(n, porder, i);
-        let k = r.get(5)? as u32;
-        for j in a..b {
-            let u = if k == ZERO_K {
-                0
-            } else {
-                let q = r.get_unary()?;
-                (q << k) | r.get(k)?
-            };
-            x[h + j] = unzigzag(u) + predict(&pred, x, h + j);
-        }
+    let mut buckets = Vec::with_capacity(n);
+    for j in 0..n {
+        let u = m.code(d, slot, 0, other.get(j).copied().unwrap_or(0));
+        buckets.push(bucket(u));
+        x[h + j] = unzigzag(u) + predict(&pred, x, h + j);
     }
-    Ok(())
+    if d.overrun > 4 {
+        return Err("file is truncated".into());
+    }
+    Ok(buckets)
 }
 
 // ---------------------------------------------------------------- stereo
@@ -401,7 +382,8 @@ pub fn compress_with(original: &[u8], settings: &Settings) -> Result<Vec<u8>, St
     put_u32(&mut out, w.trailer.len() as u32);
     out.extend_from_slice(&w.trailer);
 
-    let mut bw = BitWriter::new();
+    let mut enc = Encoder::new();
+    let mut model = ResidualModel::new();
     let mut start = 0;
     while start < frames {
         let n = FRAME.min(frames - start);
@@ -426,23 +408,24 @@ pub fn compress_with(original: &[u8], settings: &Settings) -> Result<Vec<u8>, St
                 (pm.bits + ps.bits, MS),
             ];
             let mode = options.iter().min_by_key(|o| o.0).unwrap().1;
-            bw.put(mode, 2);
+            enc.raw(mode, 2);
             let (a, b) = match mode {
                 LR => (&pl, &pr),
                 LS => (&pl, &ps),
                 RS => (&pr, &ps),
                 _ => (&pm, &ps),
             };
-            write_channel(&mut bw, a);
-            write_channel(&mut bw, b);
+            write_channel(&mut enc, &mut model, 0, a, &[]);
+            let other: Vec<usize> = a.res.iter().map(|&u| bucket(u)).collect();
+            write_channel(&mut enc, &mut model, 1, b, &other);
         } else {
             for c in 0..ch {
-                write_channel(&mut bw, &plan_channel(&chan(c), h, settings));
+                write_channel(&mut enc, &mut model, c.min(1), &plan_channel(&chan(c), h, settings), &[]);
             }
         }
         start += n;
     }
-    out.extend_from_slice(&bw.finish());
+    out.extend_from_slice(&enc.finish());
     Ok(out)
 }
 
@@ -477,7 +460,7 @@ impl<'a> Cursor<'a> {
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut c = Cursor { d: data, p: 0 };
     if c.take(4)? != MAGIC {
-        return Err("not a MAU2 file".into());
+        return Err("not a MAU3 file".into());
     }
     let version = c.u8()?;
     if version != VERSION {
@@ -501,7 +484,8 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("corrupt length".into()); // more samples than the data could hold
     }
     let mut samples = vec![0i32; total];
-    let mut r = BitReader::new(&data[c.p..]);
+    let mut r = Decoder::new(&data[c.p..]);
+    let mut model = ResidualModel::new();
     let mut a: Vec<i64> = Vec::with_capacity(HIST + frame);
     let mut b: Vec<i64> = Vec::with_capacity(HIST + frame);
     let mut start = 0;
@@ -509,7 +493,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         let n = frame.min(frames - start);
         let h = HIST.min(start);
         if ch == 2 {
-            let mode = r.get(2)?;
+            let mode = r.raw(0, 2);
             a.clear();
             b.clear();
             for i in start - h..start {
@@ -523,8 +507,8 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                 a.push(x);
                 b.push(y);
             }
-            read_channel(&mut r, &mut a, h, n)?;
-            read_channel(&mut r, &mut b, h, n)?;
+            let other = read_channel(&mut r, &mut model, 0, &mut a, h, n, &[])?;
+            read_channel(&mut r, &mut model, 1, &mut b, h, n, &other)?;
             for i in 0..n {
                 let (x, y) = (a[h + i], b[h + i]);
                 let (l, rr) = match mode {
@@ -546,7 +530,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                 for i in start - h..start {
                     a.push(samples[i * ch + cc] as i64);
                 }
-                read_channel(&mut r, &mut a, h, n)?;
+                read_channel(&mut r, &mut model, cc.min(1), &mut a, h, n, &[])?;
                 for i in 0..n {
                     samples[(start + i) * ch + cc] = a[h + i] as i32;
                 }
