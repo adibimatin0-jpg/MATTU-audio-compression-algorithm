@@ -110,6 +110,7 @@ kbd{font:inherit;border:1px solid var(--line);border-radius:4px;padding:0 6px;ba
 </main>
 
 <script type="application/octet-stream" id="wasm-b64">__WASM_BASE64__</script>
+<script type="application/octet-stream" id="demo-b64">__DEMO_BASE64__</script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -168,9 +169,9 @@ function fmt(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':
 function mb(b) { return b >= 1e6 ? (b / 1e6).toFixed(b >= 1e8 ? 0 : 2) + ' MB' : (b / 1e3).toFixed(0) + ' kB'; }
 function num(n) { return Math.round(n).toLocaleString('en-US'); }
 
-async function load(buf, name) {
+async function load(buf, name, autoplay = false) {
   stop(); if (worker) worker.terminate();
-  T = { name, size: buf.byteLength, ch: 0, rate: 0, frames: 0, decoded: 0, pcm: null,
+  T = { name, size: buf.byteLength, ch: 0, rate: 0, frames: 0, decoded: 0, pcm: null, autoplay,
         peaks: new Float32Array(BINS), fb: [], frameSize: 4096, done: false, ok: null, ms: 0 };
   pos = 0; waiting = false;
   $('title').textContent = name;
@@ -220,6 +221,7 @@ function onWorker(e) {
     $('play').disabled = T.frames === 0;
     setVerify('Checking', 'CRC-32 of the whole WAV, checked when decoding ends', false);
     resize();
+    if (T.autoplay) play(); // waits for the first second of audio
   }
   if (m.type === 'chunk') {
     T.pcm.set(m.pcm, m.at * T.ch);
@@ -447,18 +449,25 @@ addEventListener('dragover', e => { e.preventDefault(); document.body.classList.
 addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
 addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('dragging'); openFile(e.dataTransfer.files[0]); });
 
-// A demo track sits next to the page in some builds (demo.mau, made by tools/make_demo.py).
+// Optional demo track (made by tools/make_demo.py): inlined by
+// `build.sh demo.mau`, or a demo.mau next to the page.
 async function demo(autoplay) {
   try {
-    const r = await fetch('demo.mau');
-    if (!r.ok) return false;
-    await load(await r.arrayBuffer(), 'Demo loop, synthesized');
-    if (autoplay) play();
+    let buf;
+    const b64 = $('demo-b64').textContent.trim();
+    if (b64 && !b64.startsWith('__')) buf = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
+    else {
+      if (location.protocol === 'file:') return false;
+      const r = await fetch('demo.mau');
+      if (!r.ok) return false;
+      buf = await r.arrayBuffer();
+    }
+    await load(buf, 'Demo loop, synthesized', autoplay);
     return true;
   } catch { return false; }
 }
 $('demo').addEventListener('click', () => demo(true));
-if (location.protocol !== 'file:') demo(false).then(ok => { $('demo').hidden = !ok; });
+demo(false).then(ok => { $('demo').hidden = !ok; });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
 new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 }

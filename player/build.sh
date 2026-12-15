@@ -2,17 +2,20 @@
 # Build the browser player: compiles the decoder to WebAssembly and inlines
 # it into one self-contained page, player/mattu-player.html.
 #   rustup target add wasm32-unknown-unknown   (once)
-#   sh player/build.sh
+#   sh player/build.sh                 (no demo)
+#   sh player/build.sh demo.mau out.html   (with a demo track inlined)
 set -e
 cd "$(dirname "$0")/.."
 cargo build --release --lib --target wasm32-unknown-unknown
 WASM=target/wasm32-unknown-unknown/release/mattu_audio.wasm
-python3 - "$WASM" <<'PY'
+OUT=${2:-player/mattu-player.html}
+python3 - "$WASM" "$OUT" "$1" <<'PY'
 import base64, sys
-wasm = base64.b64encode(open(sys.argv[1], 'rb').read()).decode()
+b64 = lambda p: base64.b64encode(open(p, 'rb').read()).decode() if p else ''
 page = open('player/player.html').read()
-assert '__WASM_BASE64__' in page
-open('player/mattu-player.html', 'w').write(page.replace('__WASM_BASE64__', wasm))
+assert '__WASM_BASE64__' in page and '__DEMO_BASE64__' in page
+page = page.replace('__WASM_BASE64__', b64(sys.argv[1])).replace('__DEMO_BASE64__', b64(sys.argv[3]))
+open(sys.argv[2], 'w').write(page)
 PY
 cp "$WASM" player/mattu_audio.wasm
-echo "built player/mattu-player.html ($(wc -c < player/mattu-player.html) bytes)"
+echo "built $OUT ($(wc -c < "$OUT") bytes)"

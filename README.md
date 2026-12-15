@@ -56,7 +56,7 @@ Two ways to listen to a `.mau` file. Both start playing at once and decode while
 - size against the WAV, average bitrate, decoding speed;
 - the CRC-32 check at the end: **Bit-exact** means the decoded audio and WAV header are identical to the original file.
 
-Keys: Space play/pause, left/right arrows 5 s. Rebuild after codec changes with `sh player/build.sh` (needs `rustup target add wasm32-unknown-unknown`). `player/player.html` is the source; the build inlines `mattu_audio.wasm` into `mattu-player.html`. If the page finds a `demo.mau` next to it (made by `tools/make_demo.py`), it loads it as a demo.
+Keys: Space play/pause, left/right arrows 5 s. Rebuild after codec changes with `sh player/build.sh` (needs `rustup target add wasm32-unknown-unknown`). `player/player.html` is the source; the build inlines `mattu_audio.wasm` into `mattu-player.html`. `sh player/build.sh demo.mau out.html` also inlines a demo track (make one with `tools/make_demo.py`); a `demo.mau` served next to the page works too.
 
 **Command line:** `mattu-audio play song.mau` streams the decoded WAV into `ffplay`, `aplay` or `paplay`, whichever is installed (on macOS it decodes to a temporary file for `afplay`). Set `MATTU_PLAYER` to use another program that reads a WAV on stdin, e.g. `MATTU_PLAYER="mpv -"`. The CRC is checked when decoding ends.
 
