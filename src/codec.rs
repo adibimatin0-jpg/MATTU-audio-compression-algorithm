@@ -1,10 +1,18 @@
-//! MAU1: FLAC-style baseline codec.
+//! MAU2: FLAC-style codec with LPC.
 //!
 //! Per frame of `FRAME` samples per channel:
 //! - stereo: pick the cheapest of L/R, L/S, R/S, M/S;
-//! - per channel: pick the fixed polynomial predictor (order 0-4) with the
-//!   smallest residual;
+//! - per channel: pick the cheapest predictor: fixed polynomial (order 0-4)
+//!   or LPC (order 1-32, quantized coefficients stored in the frame);
 //! - code the residuals with partitioned Rice codes.
+//!
+//! Prediction continues across frames: the first samples of a frame are
+//! predicted from the end of the previous frame (converted to the frame's
+//! stereo mode), so frames need no warm-up samples.
+//!
+//! The encoder may use floating point to *choose* coefficients, but the
+//! prediction itself (encoder and decoder) is integer only, so decoding is
+//! exact on every machine.
 //!
 //! The original header and trailer bytes are stored, and a CRC-32 of the
 //! whole original file is checked after decoding.
@@ -13,24 +21,54 @@ use crate::bits::{BitReader, BitWriter};
 use crate::crc::crc32;
 use crate::wav;
 
-pub const MAGIC: &[u8; 4] = b"MAU1";
-pub const VERSION: u8 = 1;
+pub const MAGIC: &[u8; 4] = b"MAU2";
+pub const VERSION: u8 = 2;
 pub const FRAME: usize = 4096;
-const MAX_ORDER: usize = 4;
+/// Samples of history carried from the previous frame.
+const HIST: usize = 32;
+const MAX_FIXED: usize = 4;
+const MAX_LPC: usize = 32;
+const LPC_KIND: u64 = 5;
 const MAX_PORDER: u32 = 8;
 const MIN_PARTITION: usize = 16;
 const MAX_K: u32 = 30;
+/// Rice parameter value meaning "every residual in this partition is zero".
+const ZERO_K: u32 = 31;
 
-// ---------------------------------------------------------------- prediction
+// ---------------------------------------------------------------- predictors
+
+#[derive(Clone, Debug)]
+enum Predictor {
+    Fixed(usize),
+    Lpc { coefs: Vec<i32>, qbits: u32, shift: u32 },
+}
 
 #[inline]
-fn predict(x: &[i64], n: usize, order: usize) -> i64 {
-    match order.min(n) {
+fn fixed_pred(x: &[i64], j: usize, order: usize) -> i64 {
+    match order.min(j) {
         0 => 0,
-        1 => x[n - 1],
-        2 => 2 * x[n - 1] - x[n - 2],
-        3 => 3 * x[n - 1] - 3 * x[n - 2] + x[n - 3],
-        _ => 4 * x[n - 1] - 6 * x[n - 2] + 4 * x[n - 3] - x[n - 4],
+        1 => x[j - 1],
+        2 => 2 * x[j - 1] - x[j - 2],
+        3 => 3 * x[j - 1] - 3 * x[j - 2] + x[j - 3],
+        _ => 4 * x[j - 1] - 6 * x[j - 2] + 4 * x[j - 3] - x[j - 4],
+    }
+}
+
+/// Prediction of x[j] from x[..j]. Shared by encoder and decoder.
+#[inline]
+fn predict(p: &Predictor, x: &[i64], j: usize) -> i64 {
+    match p {
+        Predictor::Fixed(o) => fixed_pred(x, j, *o),
+        Predictor::Lpc { coefs, shift, .. } => {
+            if j < coefs.len() {
+                return fixed_pred(x, j, 2);
+            }
+            let mut s: i64 = 0;
+            for (i, &c) in coefs.iter().enumerate() {
+                s += c as i64 * x[j - 1 - i];
+            }
+            s >> shift
+        }
     }
 }
 
@@ -44,8 +82,86 @@ fn unzigzag(u: u64) -> i64 {
     ((u >> 1) as i64) ^ -((u & 1) as i64)
 }
 
-fn residuals(x: &[i64], order: usize) -> Vec<u64> {
-    (0..x.len()).map(|n| zigzag(x[n] - predict(x, n, order))).collect()
+/// Residuals for x[h..], using x[..h] as history.
+fn residuals(x: &[i64], h: usize, p: &Predictor) -> Vec<u64> {
+    (h..x.len()).map(|j| zigzag(x[j] - predict(p, x, j))).collect()
+}
+
+// ---------------------------------------------------------------- LPC analysis
+
+/// Tukey window with the given taper fraction.
+fn tukey(n: usize, alpha: f64) -> Vec<f64> {
+    let taper = ((alpha * (n as f64 - 1.0)) / 2.0).floor() as usize;
+    (0..n)
+        .map(|i| {
+            let d = i.min(n - 1 - i);
+            if taper == 0 || d >= taper {
+                1.0
+            } else {
+                0.5 * (1.0 - (std::f64::consts::PI * d as f64 / taper as f64).cos())
+            }
+        })
+        .collect()
+}
+
+/// LPC coefficients for every order 1..=max (index o-1), from a windowed
+/// autocorrelation via Levinson-Durbin. Prediction: x[n] ~ sum a[i] x[n-1-i].
+fn lpc_all_orders(x: &[i64], window: &[f64], max: usize) -> Vec<Vec<f64>> {
+    let n = x.len();
+    let max = max.min(n.saturating_sub(1));
+    let w: Vec<f64> = x.iter().zip(window).map(|(&v, &k)| v as f64 * k).collect();
+    let mut r = vec![0.0f64; max + 1];
+    for lag in 0..=max {
+        r[lag] = (lag..n).map(|i| w[i] * w[i - lag]).sum();
+    }
+    if r[0] == 0.0 {
+        return vec![];
+    }
+    r[0] *= 1.0 + 1e-9; // tiny regularization
+    let mut out = Vec::with_capacity(max);
+    let mut a: Vec<f64> = vec![];
+    let mut err = r[0];
+    for o in 1..=max {
+        let mut acc = r[o];
+        for i in 0..a.len() {
+            acc -= a[i] * r[o - 1 - i];
+        }
+        let k = acc / err;
+        let mut na = a.clone();
+        na.push(k);
+        for i in 0..a.len() {
+            na[i] = a[i] - k * a[a.len() - 1 - i];
+        }
+        a = na;
+        err *= 1.0 - k * k;
+        out.push(a.clone());
+        if err <= 0.0 {
+            break;
+        }
+    }
+    out
+}
+
+/// Quantize to signed `qbits`-bit integers with a right shift, carrying the
+/// rounding error forward (as FLAC does).
+fn quantize(a: &[f64], qbits: u32) -> Option<(Vec<i32>, u32)> {
+    let cmax = a.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+    if cmax <= 0.0 || !cmax.is_finite() {
+        return None;
+    }
+    let limit = (1i64 << (qbits - 1)) - 1;
+    let log2 = cmax.log2().floor() as i32 + 1; // cmax < 2^log2
+    let shift = (qbits as i32 - 1 - log2).clamp(0, 31) as u32;
+    let scale = (1u64 << shift) as f64;
+    let mut err = 0.0;
+    let mut q = Vec::with_capacity(a.len());
+    for &v in a {
+        err += v * scale;
+        let c = (err.round() as i64).clamp(-limit - 1, limit);
+        q.push(c as i32);
+        err -= c as f64;
+    }
+    Some((q, shift))
 }
 
 // ---------------------------------------------------------------- Rice
@@ -59,6 +175,9 @@ fn part_bounds(n: usize, porder: u32, i: usize) -> (usize, usize) {
 /// Estimated bits to Rice-code a partition with `len` values summing to `sum`,
 /// and the best `k` for it.
 fn best_k(sum: u64, len: usize) -> (u64, u32) {
+    if sum == 0 {
+        return (5, ZERO_K);
+    }
     let len = len as u64;
     let mut best = (u64::MAX, 0);
     for k in 0..=MAX_K {
@@ -107,31 +226,87 @@ fn plan_rice(u: &[u64]) -> RicePlan {
 
 struct ChannelPlan {
     bits: u64,
-    order: usize,
+    pred: Predictor,
     res: Vec<u64>,
     rice: RicePlan,
 }
 
-fn plan_channel(x: &[i64]) -> ChannelPlan {
+fn header_bits(p: &Predictor) -> u64 {
+    match p {
+        Predictor::Fixed(_) => 3,
+        Predictor::Lpc { coefs, qbits, .. } => 3 + 5 + 4 + 5 + coefs.len() as u64 * *qbits as u64,
+    }
+}
+
+/// Encoder search settings.
+pub struct Settings {
+    /// LPC orders to try.
+    pub orders: Vec<usize>,
+    /// Coefficient precisions to try.
+    pub qbits: Vec<u32>,
+    /// Tukey window tapers to try.
+    pub windows: Vec<f64>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { orders: (1..=MAX_LPC).collect(), qbits: vec![15], windows: vec![0.5] }
+    }
+}
+
+/// `x` = history (`h` samples) followed by the frame's samples.
+fn plan_channel(x: &[i64], h: usize, s: &Settings) -> ChannelPlan {
     let mut best: Option<ChannelPlan> = None;
-    for order in 0..=MAX_ORDER {
-        let res = residuals(x, order);
+    let mut consider = |pred: Predictor| {
+        let res = residuals(x, h, &pred);
         let rice = plan_rice(&res);
-        let bits = rice.bits + 3;
+        let bits = rice.bits + header_bits(&pred);
         if best.as_ref().is_none_or(|b| bits < b.bits) {
-            best = Some(ChannelPlan { bits, order, res, rice });
+            best = Some(ChannelPlan { bits, pred, res, rice });
+        }
+    };
+    for o in 0..=MAX_FIXED {
+        consider(Predictor::Fixed(o));
+    }
+    let frame = &x[h..];
+    for &alpha in &s.windows {
+        let win = tukey(frame.len(), alpha);
+        let all = lpc_all_orders(frame, &win, MAX_LPC);
+        for &o in &s.orders {
+            if o == 0 || o > all.len() {
+                continue;
+            }
+            for &qb in &s.qbits {
+                if let Some((coefs, shift)) = quantize(&all[o - 1], qb) {
+                    consider(Predictor::Lpc { coefs, qbits: qb, shift });
+                }
+            }
         }
     }
     best.unwrap()
 }
 
 fn write_channel(w: &mut BitWriter, p: &ChannelPlan) {
-    w.put(p.order as u64, 3);
+    match &p.pred {
+        Predictor::Fixed(o) => w.put(*o as u64, 3),
+        Predictor::Lpc { coefs, qbits, shift } => {
+            w.put(LPC_KIND, 3);
+            w.put(coefs.len() as u64 - 1, 5);
+            w.put(*qbits as u64 - 1, 4);
+            w.put(*shift as u64, 5);
+            for &c in coefs {
+                w.put(c as u32 as u64, *qbits);
+            }
+        }
+    }
     w.put(p.rice.porder as u64, 4);
     let n = p.res.len();
     for (i, &k) in p.rice.ks.iter().enumerate() {
         let (a, b) = part_bounds(n, p.rice.porder, i);
         w.put(k as u64, 5);
+        if k == ZERO_K {
+            continue;
+        }
         for &u in &p.res[a..b] {
             w.put_unary(u >> k);
             w.put(u, k);
@@ -139,23 +314,46 @@ fn write_channel(w: &mut BitWriter, p: &ChannelPlan) {
     }
 }
 
-fn read_channel(r: &mut BitReader, n: usize) -> Result<Vec<i64>, String> {
-    let order = r.get(3)? as usize;
+/// Decode `n` samples into `x[h..h+n]`; `x[..h]` holds the history.
+fn read_channel(r: &mut BitReader, x: &mut Vec<i64>, h: usize, n: usize) -> Result<(), String> {
+    let kind = r.get(3)?;
+    let pred = if kind <= MAX_FIXED as u64 {
+        Predictor::Fixed(kind as usize)
+    } else if kind == LPC_KIND {
+        let order = r.get(5)? as usize + 1;
+        let qbits = r.get(4)? as u32 + 1;
+        let shift = r.get(5)? as u32;
+        let mut coefs = Vec::with_capacity(order);
+        for _ in 0..order {
+            let v = r.get(qbits)?;
+            // sign-extend
+            let c = ((v << (64 - qbits)) as i64) >> (64 - qbits);
+            coefs.push(c as i32);
+        }
+        Predictor::Lpc { coefs, qbits, shift }
+    } else {
+        return Err("corrupt frame header".into());
+    };
     let porder = r.get(4)? as u32;
-    if order > MAX_ORDER || porder > MAX_PORDER {
+    if porder > MAX_PORDER {
         return Err("corrupt frame header".into());
     }
-    let mut x = vec![0i64; n];
+    x.truncate(h);
+    x.resize(h + n, 0);
     for i in 0..(1usize << porder) {
         let (a, b) = part_bounds(n, porder, i);
         let k = r.get(5)? as u32;
         for j in a..b {
-            let q = r.get_unary()?;
-            let u = (q << k) | r.get(k)?;
-            x[j] = unzigzag(u) + predict(&x, j, order);
+            let u = if k == ZERO_K {
+                0
+            } else {
+                let q = r.get_unary()?;
+                (q << k) | r.get(k)?
+            };
+            x[h + j] = unzigzag(u) + predict(&pred, x, h + j);
         }
     }
-    Ok(x)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- stereo
@@ -166,6 +364,15 @@ const LS: u64 = 1;
 const RS: u64 = 2;
 const MS: u64 = 3;
 
+#[inline]
+fn side(l: i64, r: i64) -> i64 {
+    l - r
+}
+#[inline]
+fn mid(l: i64, r: i64) -> i64 {
+    r + ((l - r) >> 1)
+}
+
 // ---------------------------------------------------------------- file
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
@@ -173,6 +380,10 @@ fn put_u32(out: &mut Vec<u8>, v: u32) {
 }
 
 pub fn compress(original: &[u8]) -> Result<Vec<u8>, String> {
+    compress_with(original, &Settings::default())
+}
+
+pub fn compress_with(original: &[u8], settings: &Settings) -> Result<Vec<u8>, String> {
     let w = wav::parse(original)?;
     let ch = w.channels as usize;
     let frames = w.samples.len() / ch;
@@ -194,15 +405,20 @@ pub fn compress(original: &[u8]) -> Result<Vec<u8>, String> {
     let mut start = 0;
     while start < frames {
         let n = FRAME.min(frames - start);
+        let h = HIST.min(start);
+        // history + frame, per input channel
         let chan = |c: usize| -> Vec<i64> {
-            (0..n).map(|i| w.samples[(start + i) * ch + c] as i64).collect()
+            (start - h..start + n).map(|i| w.samples[i * ch + c] as i64).collect()
         };
         if ch == 2 {
             let l = chan(0);
             let r = chan(1);
-            let s: Vec<i64> = l.iter().zip(&r).map(|(a, b)| a - b).collect();
-            let m: Vec<i64> = r.iter().zip(&s).map(|(b, d)| b + (d >> 1)).collect();
-            let (pl, pr, ps, pm) = (plan_channel(&l), plan_channel(&r), plan_channel(&s), plan_channel(&m));
+            let s: Vec<i64> = l.iter().zip(&r).map(|(&a, &b)| side(a, b)).collect();
+            let m: Vec<i64> = l.iter().zip(&r).map(|(&a, &b)| mid(a, b)).collect();
+            let pl = plan_channel(&l, h, settings);
+            let pr = plan_channel(&r, h, settings);
+            let ps = plan_channel(&s, h, settings);
+            let pm = plan_channel(&m, h, settings);
             let options = [
                 (pl.bits + pr.bits, LR),
                 (pl.bits + ps.bits, LS),
@@ -221,7 +437,7 @@ pub fn compress(original: &[u8]) -> Result<Vec<u8>, String> {
             write_channel(&mut bw, b);
         } else {
             for c in 0..ch {
-                write_channel(&mut bw, &plan_channel(&chan(c)));
+                write_channel(&mut bw, &plan_channel(&chan(c), h, settings));
             }
         }
         start += n;
@@ -261,7 +477,7 @@ impl<'a> Cursor<'a> {
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut c = Cursor { d: data, p: 0 };
     if c.take(4)? != MAGIC {
-        return Err("not a MAU1 file".into());
+        return Err("not a MAU2 file".into());
     }
     let version = c.u8()?;
     if version != VERSION {
@@ -279,44 +495,61 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     if channels == 0 || bits != 16 || frame == 0 {
         return Err("corrupt file header".into());
     }
-
     let ch = channels as usize;
-    let mut samples = vec![0i32; frames.checked_mul(ch).ok_or("corrupt length")?];
+    let total = frames.checked_mul(ch).ok_or("corrupt length")?;
+    if total / 4 > data.len().saturating_mul(64) {
+        return Err("corrupt length".into()); // more samples than the data could hold
+    }
+    let mut samples = vec![0i32; total];
     let mut r = BitReader::new(&data[c.p..]);
+    let mut a: Vec<i64> = Vec::with_capacity(HIST + frame);
+    let mut b: Vec<i64> = Vec::with_capacity(HIST + frame);
     let mut start = 0;
     while start < frames {
         let n = frame.min(frames - start);
-        let mut put = |c: usize, x: &[i64]| {
-            for i in 0..n {
-                samples[(start + i) * ch + c] = x[i] as i32;
-            }
-        };
+        let h = HIST.min(start);
         if ch == 2 {
             let mode = r.get(2)?;
-            let a = read_channel(&mut r, n)?;
-            let b = read_channel(&mut r, n)?;
-            let (l, rr): (Vec<i64>, Vec<i64>) = match mode {
-                LR => (a, b),
-                LS => {
-                    let rr = a.iter().zip(&b).map(|(l, s)| l - s).collect();
-                    (a, rr)
-                }
-                RS => {
-                    let l = a.iter().zip(&b).map(|(r, s)| r + s).collect();
-                    (l, a)
-                }
-                _ => {
-                    let rr: Vec<i64> = a.iter().zip(&b).map(|(m, s)| m - (s >> 1)).collect();
-                    let l = rr.iter().zip(&b).map(|(r, s)| r + s).collect();
-                    (l, rr)
-                }
-            };
-            put(0, &l);
-            put(1, &rr);
+            a.clear();
+            b.clear();
+            for i in start - h..start {
+                let (l, rr) = (samples[i * 2] as i64, samples[i * 2 + 1] as i64);
+                let (x, y) = match mode {
+                    LR => (l, rr),
+                    LS => (l, side(l, rr)),
+                    RS => (rr, side(l, rr)),
+                    _ => (mid(l, rr), side(l, rr)),
+                };
+                a.push(x);
+                b.push(y);
+            }
+            read_channel(&mut r, &mut a, h, n)?;
+            read_channel(&mut r, &mut b, h, n)?;
+            for i in 0..n {
+                let (x, y) = (a[h + i], b[h + i]);
+                let (l, rr) = match mode {
+                    LR => (x, y),
+                    LS => (x, x - y),
+                    RS => (x + y, x),
+                    _ => {
+                        let rr = x - (y >> 1);
+                        (rr + y, rr)
+                    }
+                };
+                let o = (start + i) * 2;
+                samples[o] = l as i32;
+                samples[o + 1] = rr as i32;
+            }
         } else {
             for cc in 0..ch {
-                let x = read_channel(&mut r, n)?;
-                put(cc, &x);
+                a.clear();
+                for i in start - h..start {
+                    a.push(samples[i * ch + cc] as i64);
+                }
+                read_channel(&mut r, &mut a, h, n)?;
+                for i in 0..n {
+                    samples[(start + i) * ch + cc] = a[h + i] as i32;
+                }
             }
         }
         start += n;
@@ -335,8 +568,6 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
-
-// ---------------------------------------------------------------- tests
 
 #[cfg(test)]
 mod tests {

@@ -10,7 +10,7 @@ Header fields (rate, channels, bits) and any extra WAV chunks are stored as-is, 
 
 ## 1. Framing
 
-Samples are split into frames (start with 4096 samples per channel). Frames allow seeking and streaming playback. Adaptive model state can carry across frames; a "reset point" every N frames allows seeking.
+Samples are split into frames of 4096 samples per channel. Since v2, prediction carries across frames: each frame uses the last 32 samples of the previous one as history, so no warm-up samples are stored. A "reset point" every N frames will allow seeking later.
 
 ## 2. Stereo decorrelation
 
@@ -31,7 +31,7 @@ Stages, applied in series (each stage predicts the error left by the stage befor
 
 1. **Fixed polynomial** (order 0-4, FLAC style). Cheap baseline:
    `p = 2·x[n-1] - x[n-2]` and so on.
-2. **LPC** of order up to 32, coefficients computed per frame (Levinson-Durbin) and stored quantized in the frame header. *(planned)*
+2. **LPC** of order up to 32, coefficients computed per frame (Levinson-Durbin) and stored quantized in the frame header. *(built in v2; used instead of stage 1 when cheaper, not in series yet)*
 3. **Cascaded adaptive filters (NLMS / sign-sign LMS)** of several lengths, e.g. 256, 32 and 16 taps. They learn while decoding, so they cost no side information. This is where Monkey's Audio and OptimFROG get their edge. *(planned)*
 4. **Stage-2 mixing:** feed the outputs of the predictors into a small mixer (as in MATTU text) that learns which predictor to trust right now. *(planned)*
 
@@ -81,7 +81,7 @@ Decoding at the speed of the MATTU text coder (~1 MB/s) is about 5× faster than
 
 1. WAV reader/writer with byte-identical round trip. ✅
 2. Fixed predictor + Rice coding → first real `.mau` and a first size number. ✅ v1: 71.6% on Loser (FLAC -8: 69.2%)
-3. Stereo modes + LPC → should be near FLAC.
+3. Stereo modes + LPC → should be near FLAC. ✅ v2: 68.8% on Loser, beats FLAC -8 (69.2%) on every test file
 4. Replace Rice with the context-mixing arithmetic coder.
 5. Cascaded LMS filters + mixing → aim past FLAC, toward OptimFROG.
 6. Streaming player.
