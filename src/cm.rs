@@ -122,6 +122,10 @@ impl<'a> Decoder<'a> {
         }
         d
     }
+    /// Bytes of input consumed so far.
+    pub fn bytes_read(&self) -> usize {
+        self.pos
+    }
     #[inline]
     fn byte(&mut self) -> u32 {
         if self.pos < self.data.len() {

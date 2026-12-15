@@ -8,3 +8,6 @@ edition = "2024"
 [profile.release]
 lto = true
 codegen-units = 1
+
+[lib]
+crate-type = ["rlib", "cdylib"]

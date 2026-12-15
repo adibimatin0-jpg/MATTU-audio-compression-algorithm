@@ -39,10 +39,28 @@ cargo build --release
 cargo test --release
 mattu-audio c input.wav output.mau     # compress
 mattu-audio d output.mau restored.wav  # decompress (checks CRC-32 of the whole file)
-mattu-audio info input.wav             # show the WAV format
+mattu-audio play output.mau            # play while decoding
+mattu-audio info input.wav             # show the WAV format (or a .mau file's)
 ```
 
-Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC or MP3, convert it first: `ffmpeg -i song.flac -map 0:a -c:a pcm_s16le song.wav`. A player (`play`) comes later.
+Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC or MP3, convert it first: `ffmpeg -i song.flac -map 0:a -c:a pcm_s16le song.wav`.
+
+## Player
+
+Two ways to listen to a `.mau` file. Both start playing at once and decode while they play; neither writes a WAV to disk.
+
+**Browser:** open [`player/mattu-player.html`](player/mattu-player.html) (one self-contained file, works offline and from `file://`) and drop a `.mau` file on it. The decoder is this crate compiled to WebAssembly and runs in a Web Worker, about 13x faster than real time, so a song is fully decoded in a few seconds while it already plays. The page shows:
+
+- the waveform, painted as decoding moves along; click or drag to seek (seeking past the decoded part waits for the decoder);
+- a strip with the bitrate of every coded frame (how hard each part of the song was to compress);
+- size against the WAV, average bitrate, decoding speed;
+- the CRC-32 check at the end: **Bit-exact** means the decoded audio and WAV header are identical to the original file.
+
+Keys: Space play/pause, left/right arrows 5 s. Rebuild after codec changes with `sh player/build.sh` (needs `rustup target add wasm32-unknown-unknown`). `player/player.html` is the source; the build inlines `mattu_audio.wasm` into `mattu-player.html`. `sh player/build.sh demo.mau out.html` also inlines a demo track (make one with `tools/make_demo.py`); a `demo.mau` served next to the page works too.
+
+**Command line:** `mattu-audio play song.mau` streams the decoded WAV into `ffplay`, `aplay` or `paplay`, whichever is installed (on macOS it decodes to a temporary file for `afplay`). Set `MATTU_PLAYER` to use another program that reads a WAV on stdin, e.g. `MATTU_PLAYER="mpv -"`. The CRC is checked when decoding ends.
+
+Both use `codec::StreamDecoder`, which decodes one 4096-sample frame at a time and computes the CRC as it goes; `decompress` is built on it too. The format has no seek points yet, so the decoder always starts at the beginning: seeking is instant inside the decoded part.
 
 ## Results
 

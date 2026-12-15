@@ -10,6 +10,13 @@ Compress 17 s, decompress 11.7 s on Loser (3:43 of audio, so ~19x real time).
 
 Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> LMS 16 -> cross-channel LMS 16 -> stage-3 mixer -> context-mixing coder.
 
+## Player (done)
+
+- `mattu-audio play file.mau`: streams to ffplay/aplay/paplay while decoding (afplay on macOS via a temp file).
+- `player/mattu-player.html`: browser player, decoder in WebAssembly (`src/wasm.rs`, ~63 kB), ~13x real time in a Web Worker.
+  Rebuild with `sh player/build.sh` after any codec change, or the page will reject new files.
+- `codec::StreamDecoder` decodes frame by frame with a running CRC; `decompress` uses it.
+
 ## Test files (git-ignored)
 
 - `data/loser.wav`: Loser (Tame Impala), from the user's CD-quality FLAC. Make it with
@@ -26,5 +33,5 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> LMS 16 -> cro
 1. **Second long filter / two filter speeds:** e.g. a 2048-tap slow filter next to the 512-tap one; more inputs to the stage-3 mixer.
 2. **Context for the coder from the predictors:** e.g. the size of the LMS correction, or the stage-3 mixer's recent error, as context for the bucket model.
 3. **Encoder speed:** skip predictors that cannot win.
-4. **Player** (`mattu-audio play`): decoding is ~19x real time, enough for streaming.
+4. **Seek points** for the player: reset the models every N frames (costs size; measure it) so playback can start in the middle of a long file without decoding from the start.
 5. Repetition prediction only if we test music with exact loops (`tools/repetition_probe.py` first).

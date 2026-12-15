@@ -5,3 +5,4 @@
 *.flac
 *.mp3
 *.ogg
+/player/mattu_audio.wasm
