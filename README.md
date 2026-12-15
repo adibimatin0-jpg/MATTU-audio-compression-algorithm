@@ -1,6 +1,6 @@
 # MATTU Audio Compression Algorithm
 
-A **lossless** audio codec written in Rust (`.mau`), plus a lossy one (`.mal`) in progress. A file compressed with it decodes to exactly the same samples as the original WAV, bit for bit. Nothing is lost in quality.
+A **lossless** audio codec written in Rust (`.mau`), plus a lossy one (`.mal`) in progress. A `.mau` file decodes to exactly the same samples as the original WAV, bit for bit: nothing is lost. A `.mal` file is smaller and keeps only what the ear should notice.
 
 This is the audio sister project of [MATTU Compression Algorithm](https://github.com/adibimatin0-jpg/MATTU-Compression-Algorithm) (a context-mixing text compressor). It reuses that project's main idea: predict well, then let an arithmetic coder store only the surprise.
 
