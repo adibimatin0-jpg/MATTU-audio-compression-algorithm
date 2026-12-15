@@ -1,0 +1,87 @@
+# Core algorithm
+
+This file describes the design. Parts marked *(planned)* are not built yet.
+
+## 0. Input
+
+PCM WAV: 16-bit (later 24-bit), 1 or 2 channels, any sample rate. One second of CD audio (44.1 kHz, 16-bit stereo) is 176,400 bytes.
+
+Header fields (rate, channels, bits) and any extra WAV chunks are stored as-is, so the restored file is **byte-identical**, not only sample-identical.
+
+## 1. Framing
+
+Samples are split into frames (start with 4096 samples per channel). Frames allow seeking and streaming playback. Adaptive model state can carry across frames; a "reset point" every N frames allows seeking.
+
+## 2. Stereo decorrelation
+
+For each sample pair (L, R):
+
+```
+side = L - R
+mid  = R + (side >> 1)        // equals floor((L+R)/2), exactly reversible
+```
+
+Inverse: `R = mid - (side >> 1)`, `L = side + R`. The encoder can choose per frame between L/R, M/S, L/S and R/S, picking the cheapest, like FLAC does. Later the second channel can also be predicted *from* the first (inter-channel prediction).
+
+## 3. Prediction
+
+The predictor guesses sample `x[n]` from the previous samples. Better guesses mean smaller residuals.
+
+Stages, applied in series (each stage predicts the error left by the stage before it):
+
+1. **Fixed polynomial** (order 0-4, FLAC style). Cheap baseline:
+   `p = 2·x[n-1] - x[n-2]` and so on.
+2. **LPC** of order up to 32, coefficients computed per frame (Levinson-Durbin) and stored quantized in the frame header. *(planned)*
+3. **Cascaded adaptive filters (NLMS / sign-sign LMS)** of several lengths, e.g. 256, 32 and 16 taps. They learn while decoding, so they cost no side information. This is where Monkey's Audio and OptimFROG get their edge. *(planned)*
+4. **Stage-2 mixing:** feed the outputs of the predictors into a small mixer (as in MATTU text) that learns which predictor to trust right now. *(planned)*
+
+All filters use integer, fixed-point math with defined rounding, so encoder and decoder stay exactly in step.
+
+## 4. Residual
+
+```
+e[n] = x[n] - prediction[n]
+```
+
+Map to unsigned for coding: `u = (e << 1) ^ (e >> 31)` (zig-zag).
+
+## 5. Entropy coding
+
+**Baseline: Rice coding** (FLAC style). The parameter `k` is picked per partition. Simple and fast, and it gives a reference number to beat.
+
+**Main coder: context mixing + binary arithmetic coding** (from MATTU text):
+
+- Split each residual into *bucket* (roughly log2 of |e|, coded with a binary tree) + *low bits*.
+- The bucket bits are predicted from contexts such as:
+  - the recent average residual size (an energy estimate, the strongest context),
+  - the previous residual's bucket,
+  - the other channel's residual at the same time,
+  - the position in the bucket tree.
+- A logistic mixer combines these predictions, followed by an SSE/APM stage, and the arithmetic coder writes about -log2(p) bits.
+- Low bits close to the noise floor are almost random: code them with a simple adaptive model or store them directly.
+
+## 6. File format `.mau` (draft)
+
+```
+magic     "MAU1"
+version   u8
+wav hdr   length + original header bytes (for byte-identical restore)
+info      sample rate, channels, bits per sample, total samples
+frames    [frame header + coded residuals] ...
+trailer   extra WAV chunks, CRC32 of the original file
+```
+
+The decoder checks the CRC32 and fails loudly if the output is not exact.
+
+## 7. Player *(planned)*
+
+Decoding at the speed of the MATTU text coder (~1 MB/s) is about 5× faster than CD playback needs (176 KB/s), so decoding while playing is realistic. Plan: `mattu-audio play` decodes frames into a ring buffer feeding the sound card. Until then: decode to WAV and use any player.
+
+## 8. Build order
+
+1. WAV reader/writer with byte-identical round trip. ✅ reader started (`info`)
+2. Fixed predictor + Rice coding → first real `.mau` and a first size number.
+3. Stereo modes + LPC → should be near FLAC.
+4. Replace Rice with the context-mixing arithmetic coder.
+5. Cascaded LMS filters + mixing → aim past FLAC, toward OptimFROG.
+6. Streaming player.

@@ -1,0 +1,10 @@
+[package]
+name = "mattu-audio"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
