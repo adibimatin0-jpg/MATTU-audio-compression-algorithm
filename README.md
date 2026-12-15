@@ -32,17 +32,37 @@ Decoding runs the same steps backwards. All math is integer only, so every machi
 
 The full design is in [docs/ALGORITHM.md](docs/ALGORITHM.md). The current state and next steps are in [STATUS.md](STATUS.md).
 
-## Use (planned)
+## Use
 
 ```
 cargo build --release
+cargo test --release
 mattu-audio c input.wav output.mau     # compress
-mattu-audio d output.mau restored.wav  # decompress
+mattu-audio d output.mau restored.wav  # decompress (checks CRC-32 of the whole file)
 mattu-audio info input.wav             # show the WAV format
-mattu-audio play output.mau            # decode and play (later)
 ```
 
-Only `info` works right now.
+Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC or MP3, convert it first: `ffmpeg -i song.flac -map 0:a -c:a pcm_s16le song.wav`. A player (`play`) comes later.
+
+## Results
+
+Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the original WAV.
+
+| File | WAV | xz -9e | FLAC -8 | MATTU v1 |
+|---|---|---|---|---|
+| **Loser (Tame Impala), CD rip, 3:43** | 39,349,762 | 37,457,276 (95.2%) | **27,247,707 (69.2%)** | 28,168,337 (71.6%) |
+| vibe_ace (Kevin MacLeod) | 10,841,422 | 3,343,504 | **1,513,417** | 2,221,913 |
+| brahms_strings | 8,087,118 | 2,842,272 | **1,410,449** | 2,206,062 |
+| drum_bass (admiralbob77) | 4,414,662 | 1,175,828 | **646,722** | 1,001,072 |
+| trumpet_mono (sorohanro) | 470,482 | 250,788 | 122,385 | 128,246 |
+
+- The **Loser** row is the real benchmark: a true lossless CD source. Modern loud masters like this one are hard to compress; ~70% is normal for them.
+- The other four are Creative Commons tracks from [librosa's sample data](https://github.com/librosa/data). They were decoded from lossy Ogg files, so their high frequencies are cut off. That makes them unusually easy, and FLAC's LPC gains a lot on them. Use them for quick checks, not as the headline number.
+- The music files are not in this repo (copyright and size).
+
+### Versions
+
+- **v1 (2026-12-15)**, format `MAU1`: FLAC-style baseline. Frames of 4096 samples; per frame the cheapest of L/R, L/S, R/S, M/S; fixed polynomial predictor order 0-4 per channel; partitioned Rice coding. Integer only. Speed on Loser: compress 1.5 s, decompress 0.34 s (~115x faster than real time).
 
 ## Rules
 

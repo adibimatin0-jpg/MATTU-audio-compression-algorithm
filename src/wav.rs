@@ -1,16 +1,19 @@
-//! Minimal PCM WAV reader. Keeps the raw header bytes so the file can be
-//! restored byte for byte later.
+//! Minimal PCM WAV reader. Splits the file into header bytes, samples and
+//! trailer bytes so that `header + samples + trailer` is the original file,
+//! byte for byte.
 
 #[derive(Debug, Clone)]
 pub struct Wav {
     pub sample_rate: u32,
     pub channels: u16,
     pub bits_per_sample: u16,
-    /// Interleaved samples (L, R, L, R, ...).
+    /// Interleaved samples (L, R, L, R, ...). Always a whole number of
+    /// sample frames (one sample per channel).
     pub samples: Vec<i32>,
     /// Every byte before the sample data.
     pub header: Vec<u8>,
-    /// Every byte after the sample data (extra chunks).
+    /// Every byte after the coded samples: extra chunks, padding, and any
+    /// incomplete sample frame at the end of the data chunk.
     pub trailer: Vec<u8>,
 }
 
@@ -31,11 +34,8 @@ pub fn parse(bytes: &[u8]) -> Result<Wav, String> {
         let id = &bytes[pos..pos + 4];
         let size = u32_at(bytes, pos + 4) as usize;
         let body = pos + 8;
-        if body + size > bytes.len() && id != b"data" {
-            return Err("truncated chunk".into());
-        }
         if id == b"fmt " {
-            if size < 16 {
+            if size < 16 || body + 16 > bytes.len() {
                 return Err("fmt chunk too small".into());
             }
             fmt = Some((
@@ -50,10 +50,15 @@ pub fn parse(bytes: &[u8]) -> Result<Wav, String> {
                 return Err(format!("unsupported format tag {tag} (only PCM)"));
             }
             if bits != 16 {
-                return Err(format!("{bits}-bit not supported yet (only 16-bit)"));
+                return Err(format!("{bits}-bit audio is not supported yet (only 16-bit)"));
             }
-            let end = (body + size).min(bytes.len());
-            let samples = bytes[body..end]
+            if channels == 0 {
+                return Err("zero channels".into());
+            }
+            let end = body.saturating_add(size).min(bytes.len());
+            let frame_bytes = 2 * channels as usize;
+            let coded_end = body + (end - body) / frame_bytes * frame_bytes;
+            let samples = bytes[body..coded_end]
                 .chunks_exact(2)
                 .map(|c| i16::from_le_bytes([c[0], c[1]]) as i32)
                 .collect();
@@ -63,10 +68,24 @@ pub fn parse(bytes: &[u8]) -> Result<Wav, String> {
                 bits_per_sample: bits,
                 samples,
                 header: bytes[..body].to_vec(),
-                trailer: bytes[end..].to_vec(),
+                trailer: bytes[coded_end..].to_vec(),
             });
+        }
+        if body.saturating_add(size) > bytes.len() {
+            return Err("truncated chunk".into());
         }
         pos = body + size + (size & 1); // chunks are padded to even length
     }
     Err("no data chunk".into())
+}
+
+/// Rebuild the original file bytes.
+pub fn write(w: &Wav) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w.header.len() + 2 * w.samples.len() + w.trailer.len());
+    out.extend_from_slice(&w.header);
+    for &s in &w.samples {
+        out.extend_from_slice(&(s as i16).to_le_bytes());
+    }
+    out.extend_from_slice(&w.trailer);
+    out
 }

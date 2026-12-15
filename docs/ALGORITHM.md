@@ -43,11 +43,11 @@ All filters use integer, fixed-point math with defined rounding, so encoder and 
 e[n] = x[n] - prediction[n]
 ```
 
-Map to unsigned for coding: `u = (e << 1) ^ (e >> 31)` (zig-zag).
+Map to unsigned (as built in v1) for coding: `u = (e << 1) ^ (e >> 31)` (zig-zag).
 
 ## 5. Entropy coding
 
-**Baseline: Rice coding** (FLAC style). The parameter `k` is picked per partition. Simple and fast, and it gives a reference number to beat.
+**Baseline: Rice coding** (FLAC style, built in v1). The parameter `k` is picked per partition. Simple and fast, and it gives a reference number to beat.
 
 **Main coder: context mixing + binary arithmetic coding** (from MATTU text):
 
@@ -79,8 +79,8 @@ Decoding at the speed of the MATTU text coder (~1 MB/s) is about 5× faster than
 
 ## 8. Build order
 
-1. WAV reader/writer with byte-identical round trip. ✅ reader started (`info`)
-2. Fixed predictor + Rice coding → first real `.mau` and a first size number.
+1. WAV reader/writer with byte-identical round trip. ✅
+2. Fixed predictor + Rice coding → first real `.mau` and a first size number. ✅ v1: 71.6% on Loser (FLAC -8: 69.2%)
 3. Stereo modes + LPC → should be near FLAC.
 4. Replace Rice with the context-mixing arithmetic coder.
 5. Cascaded LMS filters + mixing → aim past FLAC, toward OptimFROG.
