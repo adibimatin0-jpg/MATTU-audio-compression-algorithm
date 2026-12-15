@@ -48,13 +48,13 @@ Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC o
 
 Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the original WAV.
 
-| File | WAV | xz -9e | FLAC -8 | MATTU v1 | MATTU v2 | **MATTU v3** |
-|---|---|---|---|---|---|---|
-| **Loser (Tame Impala), CD rip, 3:43** | 39,349,762 | 37,457,276 (95.2%) | 27,247,707 (69.2%) | 28,168,337 (71.6%) | 27,085,942 (68.8%) | **26,936,744 (68.5%)** |
-| vibe_ace (Kevin MacLeod) | 10,841,422 | 3,343,504 | 1,513,417 | 2,221,913 | 1,439,521 | **1,372,678** |
-| brahms_strings | 8,087,118 | 2,842,272 | 1,410,449 | 2,206,062 | 1,360,883 | **1,332,596** |
-| drum_bass (admiralbob77) | 4,414,662 | 1,175,828 | 646,722 | 1,001,072 | 619,800 | **598,136** |
-| trumpet_mono (sorohanro) | 470,482 | 250,788 | 122,385 | 128,246 | 108,581 | **103,685** |
+| File | WAV | xz -9e | FLAC -8 | MATTU v1 | MATTU v2 | MATTU v3 | **MATTU v4** |
+|---|---|---|---|---|---|---|---|
+| **Loser (Tame Impala), CD rip, 3:43** | 39,349,762 | 37,457,276 (95.2%) | 27,247,707 (69.2%) | 28,168,337 (71.6%) | 27,085,942 (68.8%) | 26,936,744 (68.5%) | **26,396,978 (67.1%)** |
+| vibe_ace (Kevin MacLeod) | 10,841,422 | 3,343,504 | 1,513,417 | 2,221,913 | 1,439,521 | 1,372,678 | **1,333,778** |
+| brahms_strings | 8,087,118 | 2,842,272 | 1,410,449 | 2,206,062 | 1,360,883 | 1,332,596 | **1,262,652** |
+| drum_bass (admiralbob77) | 4,414,662 | 1,175,828 | 646,722 | 1,001,072 | 619,800 | 598,136 | **583,639** |
+| trumpet_mono (sorohanro) | 470,482 | 250,788 | 122,385 | 128,246 | 108,581 | 103,685 | **99,588** |
 
 - The **Loser** row is the real benchmark: a true lossless CD source. Modern loud masters like this one are hard to compress; ~70% is normal for them.
 - The other four are Creative Commons tracks from [librosa's sample data](https://github.com/librosa/data). They were decoded from lossy Ogg files, and they are 22 kHz mono originals converted to 44.1 kHz stereo, so the two channels are identical and there is nothing above 11 kHz. That makes them unusually easy. Use them for quick checks, not as the headline number.
@@ -71,6 +71,11 @@ Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the
   Why the gain is small: Loser still needs ~11 bits per sample after prediction, and most of those are noise that no coder can predict. The coder can only fix how well the size of each residual is guessed, and Rice already did that fairly well. Larger gains have to come from better prediction (step 5).
 
   Tried on a 60 s clip of Loser and not kept: half-bit energy steps (+0.03%), counter limits 60/127 (no change), faster or slower energy averages (no gain). Kept: mixer learning rate 1 instead of 6, and weight sets per tree node (-0.2% together).
+- **v4 (2026-12-15)**, format `MAU4` (older files no longer decode): adaptive prediction after the LPC (`src/lms.rs`). Per channel, sample by sample: a 512-tap sign-error LMS filter on the LPC residual, then a 16-tap one, then (second stereo channel only) a 16-tap filter fed by the first channel's residual at the same moment. A stage-3 mixer learns how much to trust each of the three predictions. LPC orders limited to 1-8: with the filters in place, high LPC orders no longer pay for their coefficients. **Loser: -2.0% vs v3, -3.1% vs FLAC -8.** Speed on Loser: compress 17 s, decompress 11.7 s (~19x real time).
+
+  Measured on the 60 s clip (v3: 7,403,765 bytes): first filter steps were 8x too large (+0.25%, worse than none). 256 taps at the right step -0.92%; 512 taps -0.95%; 1024 taps -0.83%; plus the 16-tap filter -1.15%; plus the cross-channel filter -1.23%; plus the stage-3 mixer -1.58%; plus LPC orders 1-8 -1.96%. A single fixed stereo mode was worse than choosing per frame.
+
+  **Repetition ("code the predictable parts as a function") was measured and not built.** `tools/repetition_probe.py` looks for each block's best match in the previous 10 s. Loser does repeat every 8.66 s (4 bars), but vocals, effects and mixing make each pass different: the typical correlation is 0.12 (about chance), only 3% of blocks exceed 0.3, and the ideal net gain is ~0.05% of the file. It would pay off on music with exact digital loops.
 
 ## Rules
 

@@ -32,8 +32,9 @@ Stages, applied in series (each stage predicts the error left by the stage befor
 1. **Fixed polynomial** (order 0-4, FLAC style). Cheap baseline:
    `p = 2·x[n-1] - x[n-2]` and so on.
 2. **LPC** of order up to 32, coefficients computed per frame (Levinson-Durbin) and stored quantized in the frame header. *(built in v2; used instead of stage 1 when cheaper, not in series yet)*
-3. **Cascaded adaptive filters (NLMS / sign-sign LMS)** of several lengths, e.g. 256, 32 and 16 taps. They learn while decoding, so they cost no side information. This is where Monkey's Audio and OptimFROG get their edge. *(planned)*
-4. **Stage-2 mixing:** feed the outputs of the predictors into a small mixer (as in MATTU text) that learns which predictor to trust right now. *(planned)*
+3. **Cascaded adaptive filters (sign-error LMS)** on the LPC residual: 512 taps, then 16 taps, then (second stereo channel) 16 taps fed by the first channel's residual at the same moment. They learn while decoding, so they cost no side information. *(built in v4, `src/lms.rs`)*
+4. **Stage-3 mixing:** three weights, adapted by sign-sign LMS, combine the three filter predictions. *(built in v4)*
+5. **Long-term (repetition) prediction:** predict a block as gain x an earlier block (a loop or a repeated bar). *(measured, not built: ~0.05% on Loser, see README)*
 
 All filters use integer, fixed-point math with defined rounding, so encoder and decoder stay exactly in step.
 
@@ -83,5 +84,5 @@ Decoding at the speed of the MATTU text coder (~1 MB/s) is about 5× faster than
 2. Fixed predictor + Rice coding → first real `.mau` and a first size number. ✅ v1: 71.6% on Loser (FLAC -8: 69.2%)
 3. Stereo modes + LPC → should be near FLAC. ✅ v2: 68.8% on Loser, beats FLAC -8 (69.2%) on every test file
 4. Replace Rice with the context-mixing arithmetic coder. ✅ v3: 68.45% on Loser (-1.1% vs FLAC -8)
-5. Cascaded LMS filters + mixing → aim past FLAC, toward OptimFROG.
+5. Cascaded LMS filters + mixing → aim past FLAC, toward OptimFROG. ✅ v4: 67.1% on Loser (-3.1% vs FLAC -8)
 6. Streaming player.

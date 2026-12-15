@@ -4,26 +4,27 @@ Read this first when resuming. Measured numbers are in the README.
 
 ## Current best
 
-**v3 (`MAU3`)**: 26,936,744 bytes on Loser (68.45% of the WAV). FLAC -8: 27,247,707 (69.2%). **1.1% smaller than FLAC.** Round trip is byte-identical on all test files.
+**v4 (`MAU4`)**: 26,396,978 bytes on Loser (67.08% of the WAV). FLAC -8: 27,247,707 (69.24%). **3.1% smaller than FLAC.** Round trip is byte-identical on all test files.
 
-Compress 25 s, decompress 7.6 s on Loser (3:43 of audio).
+Compress 17 s, decompress 11.7 s on Loser (3:43 of audio, so ~19x real time).
 
-Where the bits go: Loser needs ~11 bits per sample after prediction. The context-mixing coder (step 4) only gained 0.55% over Rice, so **prediction is now the bottleneck**.
+Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> LMS 16 -> cross-channel LMS 16 -> stage-3 mixer -> context-mixing coder.
 
 ## Test files (git-ignored)
 
 - `data/loser.wav`: Loser (Tame Impala), from the user's CD-quality FLAC. Make it with
   `ffmpeg -i "01 Loser (Tame Impala).flac" -map 0:a -c:a pcm_s16le data/loser.wav`
-- `data/loser60.wav`: seconds 60-120 of it, for quick tuning (~7 s per run):
-  `ffmpeg -ss 60 -t 60 -i data/loser.wav -c:a pcm_s16le data/loser60.wav`. v3: 7,403,765 bytes.
+- `data/loser60.wav`: seconds 60-120 of it, for quick tuning (~4 s per run):
+  `ffmpeg -ss 60 -t 60 -i data/loser.wav -c:a pcm_s16le data/loser60.wav`. v4: 7,258,673 bytes.
 - Quick-check tracks: Creative Commons Ogg files from `https://raw.githubusercontent.com/librosa/data/main/audio/`
   (`Kevin_MacLeod_-_Vibe_Ace.ogg`, `admiralbob77_-_Choice_-_Drum-bass.ogg`, `sorohanro_-_solo-trumpet-06.ogg`,
   `Hungarian_Dance_number_5_-_Allegro_in_F_sharp_minor_(string_orchestra).ogg`), converted with ffmpeg to 44.1 kHz 16-bit.
   They are 22 kHz mono originals, so they are much easier than Loser. Loser is the number that counts.
 
-## Next, in order
+## Next ideas, in order
 
-1. **Adaptive prediction (step 5):** after the LPC, run cascaded sign-LMS / NLMS filters (e.g. 256, 32, 16 taps) on the residual, sample by sample, in both encoder and decoder. Add inter-channel prediction (predict the second channel from the first channel's current sample). Then a "stage 2" mixer of predictors. This is how Monkey's Audio and OptimFROG beat FLAC by several percent.
-2. Coder ideas left: model the bits below the top bit with energy context too; a second mixer chosen by energy.
-3. Encoder speed: skip LPC orders that cannot win.
-4. Player.
+1. **Second long filter / two filter speeds:** e.g. a 2048-tap slow filter next to the 512-tap one; more inputs to the stage-3 mixer.
+2. **Context for the coder from the predictors:** e.g. the size of the LMS correction, or the stage-3 mixer's recent error, as context for the bucket model.
+3. **Encoder speed:** skip predictors that cannot win.
+4. **Player** (`mattu-audio play`): decoding is ~19x real time, enough for streaming.
+5. Repetition prediction only if we test music with exact loops (`tools/repetition_probe.py` first).

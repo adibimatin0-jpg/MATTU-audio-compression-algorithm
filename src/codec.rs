@@ -19,12 +19,13 @@
 //! whole original file is checked after decoding.
 
 use crate::cm::{Coder, Decoder, Encoder};
+use crate::lms::{DEFAULT as STAGE2, Stage2};
 use crate::model::{bucket, ResidualModel};
 use crate::crc::crc32;
 use crate::wav;
 
-pub const MAGIC: &[u8; 4] = b"MAU3";
-pub const VERSION: u8 = 3;
+pub const MAGIC: &[u8; 4] = b"MAU4";
+pub const VERSION: u8 = 4;
 pub const FRAME: usize = 4096;
 /// Samples of history carried from the previous frame.
 const HIST: usize = 32;
@@ -242,7 +243,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { orders: (1..=MAX_LPC).collect(), qbits: vec![15], windows: vec![0.5] }
+        Settings { orders: (1..=8).collect(), qbits: vec![15], windows: vec![0.5] }
     }
 }
 
@@ -304,37 +305,55 @@ fn code_pred_header<C: Coder>(c: &mut C, p: Option<&Predictor>) -> Result<Predic
     Ok(Predictor::Lpc { coefs, qbits, shift })
 }
 
-fn write_channel(e: &mut Encoder, m: &mut ResidualModel, slot: usize, p: &ChannelPlan, other: &[usize]) {
+/// Codes one channel of a frame; returns its final residuals.
+fn write_channel(
+    e: &mut Encoder,
+    m: &mut ResidualModel,
+    s2: &mut Stage2,
+    slot: usize,
+    p: &ChannelPlan,
+    other: Option<&[i64]>,
+) -> Vec<i64> {
     code_pred_header(e, Some(&p.pred)).unwrap();
+    let mut out = Vec::with_capacity(p.res.len());
     for (j, &u) in p.res.iter().enumerate() {
-        m.code(e, slot, u, other.get(j).copied().unwrap_or(0));
+        let o = other.map(|v| v[j]);
+        let r = s2.encode(unzigzag(u), o);
+        m.code(e, slot, zigzag(r), o.map_or(0, |v| bucket(zigzag(v))));
+        out.push(r);
     }
+    out
 }
 
 /// Decode `n` samples into `x[h..h+n]`; `x[..h]` holds the history.
 /// Returns the residual buckets (context for the second channel).
+#[allow(clippy::too_many_arguments)]
 fn read_channel(
     d: &mut Decoder,
     m: &mut ResidualModel,
+    s2: &mut Stage2,
     slot: usize,
     x: &mut Vec<i64>,
     h: usize,
     n: usize,
-    other: &[usize],
-) -> Result<Vec<usize>, String> {
+    other: Option<&[i64]>,
+) -> Result<Vec<i64>, String> {
     let pred = code_pred_header(d, None)?;
     x.truncate(h);
     x.resize(h + n, 0);
-    let mut buckets = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n);
     for j in 0..n {
-        let u = m.code(d, slot, 0, other.get(j).copied().unwrap_or(0));
-        buckets.push(bucket(u));
-        x[h + j] = unzigzag(u) + predict(&pred, x, h + j);
+        let o = other.map(|v| v[j]);
+        let u = m.code(d, slot, 0, o.map_or(0, |v| bucket(zigzag(v))));
+        let r = unzigzag(u);
+        let e1 = s2.decode(r, o);
+        x[h + j] = e1.wrapping_add(predict(&pred, x, h + j));
+        out.push(r);
     }
     if d.overrun > 4 {
         return Err("file is truncated".into());
     }
-    Ok(buckets)
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- stereo
@@ -384,6 +403,7 @@ pub fn compress_with(original: &[u8], settings: &Settings) -> Result<Vec<u8>, St
 
     let mut enc = Encoder::new();
     let mut model = ResidualModel::new();
+    let mut s2: Vec<Stage2> = (0..ch).map(|_| Stage2::new(&STAGE2)).collect();
     let mut start = 0;
     while start < frames {
         let n = FRAME.min(frames - start);
@@ -415,12 +435,12 @@ pub fn compress_with(original: &[u8], settings: &Settings) -> Result<Vec<u8>, St
                 RS => (&pr, &ps),
                 _ => (&pm, &ps),
             };
-            write_channel(&mut enc, &mut model, 0, a, &[]);
-            let other: Vec<usize> = a.res.iter().map(|&u| bucket(u)).collect();
-            write_channel(&mut enc, &mut model, 1, b, &other);
+            let ra = write_channel(&mut enc, &mut model, &mut s2[0], 0, a, None);
+            write_channel(&mut enc, &mut model, &mut s2[1], 1, b, Some(&ra));
         } else {
             for c in 0..ch {
-                write_channel(&mut enc, &mut model, c.min(1), &plan_channel(&chan(c), h, settings), &[]);
+                let p = plan_channel(&chan(c), h, settings);
+                write_channel(&mut enc, &mut model, &mut s2[c], c.min(1), &p, None);
             }
         }
         start += n;
@@ -460,7 +480,7 @@ impl<'a> Cursor<'a> {
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut c = Cursor { d: data, p: 0 };
     if c.take(4)? != MAGIC {
-        return Err("not a MAU3 file".into());
+        return Err("not a MAU4 file".into());
     }
     let version = c.u8()?;
     if version != VERSION {
@@ -486,6 +506,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut samples = vec![0i32; total];
     let mut r = Decoder::new(&data[c.p..]);
     let mut model = ResidualModel::new();
+    let mut s2: Vec<Stage2> = (0..ch).map(|_| Stage2::new(&STAGE2)).collect();
     let mut a: Vec<i64> = Vec::with_capacity(HIST + frame);
     let mut b: Vec<i64> = Vec::with_capacity(HIST + frame);
     let mut start = 0;
@@ -507,8 +528,8 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                 a.push(x);
                 b.push(y);
             }
-            let other = read_channel(&mut r, &mut model, 0, &mut a, h, n, &[])?;
-            read_channel(&mut r, &mut model, 1, &mut b, h, n, &other)?;
+            let ra = read_channel(&mut r, &mut model, &mut s2[0], 0, &mut a, h, n, None)?;
+            read_channel(&mut r, &mut model, &mut s2[1], 1, &mut b, h, n, Some(&ra))?;
             for i in 0..n {
                 let (x, y) = (a[h + i], b[h + i]);
                 let (l, rr) = match mode {
@@ -530,7 +551,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                 for i in start - h..start {
                     a.push(samples[i * ch + cc] as i64);
                 }
-                read_channel(&mut r, &mut model, cc.min(1), &mut a, h, n, &[])?;
+                read_channel(&mut r, &mut model, &mut s2[cc], cc.min(1), &mut a, h, n, None)?;
                 for i in 0..n {
                     samples[(start + i) * ch + cc] = a[h + i] as i32;
                 }
