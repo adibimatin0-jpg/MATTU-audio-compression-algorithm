@@ -5,7 +5,7 @@ use std::{env, fs, process::exit, time::Instant};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  mattu-audio c input.wav output.mau   compress\n  mattu-audio d input.mau output.wav   decompress\n  mattu-audio play input.mau          play (via ffplay, aplay, paplay or afplay)\n  mattu-audio info input.wav|input.mau"
+        "usage:\n  mattu-audio c input.wav output.mau   compress\n  mattu-audio d input.mau output.wav   decompress\n  mattu-audio play input.mau          play (via ffplay, aplay, paplay or afplay)\n  mattu-audio info input.wav|input.mau\n  mattu-audio lc input.wav output.mal [kbps]   lossy compress (default 128 kbps)\n  mattu-audio ld input.mal output.wav   lossy decompress"
     );
     exit(2)
 }
@@ -36,6 +36,28 @@ fn main() {
     }
     let t = Instant::now();
     match args[1].as_str() {
+        "lc" if args.len() == 4 || args.len() == 5 => {
+            let kbps: f64 = args.get(4).map_or(128.0, |v| v.parse().unwrap_or_else(|_| usage()));
+            let input = read(&args[2]);
+            let (out, noise_db) = mattu_audio::lossy::compress_kbps(&input, kbps).unwrap_or_else(|e| fail(e));
+            write(&args[3], &out);
+            let w = wav::parse(&input).unwrap_or_else(|e| fail(e));
+            let secs = (w.samples.len() / w.channels as usize) as f64 / w.sample_rate.max(1) as f64;
+            println!(
+                "{} -> {} bytes ({:.1} kbps, noise {:+.1} dB) in {:.2} s",
+                input.len(),
+                out.len(),
+                out.len() as f64 * 8.0 / secs / 1000.0,
+                noise_db,
+                t.elapsed().as_secs_f64()
+            );
+        }
+        "ld" if args.len() == 4 => {
+            let input = read(&args[2]);
+            let out = mattu_audio::lossy::decompress(&input).unwrap_or_else(|e| fail(e));
+            write(&args[3], &out);
+            println!("{} -> {} bytes in {:.2} s", input.len(), out.len(), t.elapsed().as_secs_f64());
+        }
         "c" if args.len() == 4 => {
             let input = read(&args[2]);
             let out = codec::compress(&input).unwrap_or_else(|e| fail(e));

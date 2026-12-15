@@ -1,6 +1,6 @@
 # MATTU Audio Compression Algorithm
 
-A **lossless** audio codec written in Rust. A file compressed with it decodes to exactly the same samples as the original WAV, bit for bit. Nothing is lost in quality.
+A **lossless** audio codec written in Rust (`.mau`), plus a lossy one (`.mal`) in progress. A file compressed with it decodes to exactly the same samples as the original WAV, bit for bit. Nothing is lost in quality.
 
 This is the audio sister project of [MATTU Compression Algorithm](https://github.com/adibimatin0-jpg/MATTU-Compression-Algorithm) (a context-mixing text compressor). It reuses that project's main idea: predict well, then let an arithmetic coder store only the surprise.
 
@@ -62,7 +62,54 @@ Keys: Space play/pause, left/right arrows 5 s. Rebuild after codec changes with 
 
 Both use `codec::StreamDecoder`, which decodes one 4096-sample frame at a time and computes the CRC as it goes; `decompress` is built on it too. The format has no seek points yet, so the decoder always starts at the beginning: seeking is instant inside the decoded part.
 
-## Results
+## Lossy format (`.mal`), work in progress
+
+A second, **lossy** format next to the lossless `.mau`: it throws away sound the ear should not notice, to compete with MP3. Same repo, same context-mixing coder.
+
+```
+mattu-audio lc input.wav output.mal [kbps]   # lossy compress (default 128 kbps)
+mattu-audio ld input.mal output.wav          # decode
+```
+
+How it works (`src/lossy/`):
+1. **MDCT** of 2048-sample blocks (1024 new samples each), sine window. When a sudden sound is detected the block switches to **8 short 256-sample transforms**, with start/stop windows around them (as in AAC), so noise does not smear in front of drum hits.
+2. **Psychoacoustic model** (`psy.rs`): masking spread over the Bark scale, tonality from spectral flatness, threshold of hearing. For long blocks the allowed noise is also capped by the quietest of 8 short sub-windows, with forward masking (the ear stays less sensitive just after a loud sound). A 10 dB safety margin below 500 Hz (fading out by 3 kHz) protects the bass.
+3. **Stereo** per band: L/R or M/S, whichever needs fewer bits.
+4. **Quantization** per band with the coarsest step whose noise stays under the allowed noise.
+5. **Context-mixing coder** for window types, flags, scale factors and values (MP3 uses fixed Huffman tables).
+6. **Rate control**: the encoder searches the overall noise level that hits the requested bitrate.
+
+### How quality is measured
+
+There is no listening panel here, and ViSQOL/PEAQ could not be installed, so `tools/nmr_meter.py` is an independent **noise-to-mask ratio** meter, the principle behind PEAQ's NMR measures. It is built differently from the encoder's model (FFT instead of MDCT, Schroeder spreading, its own tonality rule), so it does not simply reward what the encoder optimizes. It runs at 2048-sample frames (like PEAQ) and at 256-sample frames (to catch pre-echo). "Bad frames" = frames where some band's noise exceeds the mask by more than 1.5 dB.
+
+It ranks known codecs sensibly: MP3 improves steadily with bitrate, and Opus beats MP3, as listening tests do. But it is a model, not ears: **the claims below need a listening test to confirm.** Caveat: the encoder settings were tuned on seconds 60-120 of Loser using this meter; the first 60 s and the other tracks were not used for tuning.
+
+### Results (Loser, full song, LAME for MP3)
+
+| | Size | NMR long | bad long | NMR short | bad short |
+|---|---|---|---|---|---|
+| MP3 128 kbps | 3,570,425 | -12.15 | 8.1% | -10.63 | 19.9% |
+| **MATTU 128 kbps** | **3,564,702** | **-14.11** | **4.3%** | **-12.38** | **10.9%** |
+| **MATTU 112 kbps** | **3,120,388 (-13%)** | **-12.72** | **7.5%** | **-11.00** | **16.0%** |
+| MATTU 104 kbps | 2,898,448 (-19%) | -12.01 | 9.8% | -10.30 | 19.5% |
+
+Lower NMR and fewer bad frames are better. By this meter, MATTU reaches MP3 128's quality at about 104-112 kbps, i.e. **13-19% smaller**. Opus (a 2012 codec) is still better than MATTU at 96-128 kbps on Loser (first 60 s, unseen in tuning: Opus 128 -14.89 / 4.1% / -13.19 / 7.8%, MATTU 128 -14.14 / 4.8% / -12.34 / 11.8%) and about even at 192.
+
+Compare yourself: `sh tools/lossy_eval.sh clip.wav` (MP3, Opus and MATTU at 96/128/192 kbps, both meters).
+
+What made the difference (128 kbps, tuning clip, NMR long / bad long / NMR short / bad short; MP3: -12.01 / 8.8% / -10.63 / 19.7%):
+
+| Step | Result |
+|---|---|
+| First version (long blocks only) | -12.33 / 6.2% / -9.67 / 33.1% |
+| + block switching | -12.34 / 4.2% / -9.81 / 33.1% (few blocks switch on this loud master) |
+| + short-time cap with forward masking 0.8 | -12.91 / 4.3% / -10.67 / 25.2% |
+| + 10 dB bass margin | **-13.81 / 5.0% / -12.14 / 11.6%** |
+
+The last step came from a per-frequency breakdown: MP3 keeps its bass noise ~28 dB under the mask and takes its risks in the treble; MATTU had spread noise evenly, so its bass noise showed in short frames. Tried and not kept: half-length blocks (1024-sample window: worse), more sensitive attack detection (worse), a 14 dB bass margin (no better), relaxing the treble by 3 dB (mixed).
+
+## Results (lossless `.mau`)
 
 Sizes in bytes. Every MATTU file was decoded and compared byte for byte with the original WAV.
 
