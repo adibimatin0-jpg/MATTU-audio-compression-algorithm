@@ -1,4 +1,5 @@
-//! MAL2: lossy MATTU audio ("MATTU Audio Lossy", `.mal`).
+//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 3
+//! (MAL3: adds noise filling to MAL2; version 2 files still decode).
 //!
 //! Per block of M = 1024 new samples:
 //! 1. Window choice: one long 2048-sample MDCT, or (when a sudden sound is
@@ -10,7 +11,9 @@
 //!    perceptual-entropy estimate.
 //! 4. Each band is quantized with the coarsest step (2^(sf/4)) whose noise
 //!    stays under the allowed noise; bands under the threshold become zero.
-//! 5. Window type, flags, scale factors and quantized values are coded with
+//! 5. Noise filling (version 3): a zero band from 6 kHz up, or above the
+//!    lowpass, sends its level, and the decoder fills it with noise.
+//! 6. Window type, flags, scale factors and quantized values are coded with
 //!    a context-mixing model and the binary arithmetic coder of `cm.rs`.
 //!
 //! The bitstream is integer-only; only the reconstruction uses floating point.
@@ -24,7 +27,9 @@ use mdct::Mdct;
 use psy::Psy;
 
 pub const MAGIC: &[u8; 4] = b"MAL2";
-pub const VERSION: u8 = 2;
+/// Format version written by the encoder. 3 adds noise filling; the
+/// decoder still reads version 2 files.
+pub const VERSION: u8 = 3;
 pub const M: usize = 1024;
 /// Short transform size and count per block.
 pub const MS: usize = 128;
@@ -49,13 +54,33 @@ struct Block {
     zero: Vec<Vec<bool>>,
     sf: Vec<Vec<i32>>,
     q: Vec<Vec<i32>>,
+    /// Zero band filled with noise (MAL3), at level 2^(nfl/4) RMS per value.
+    fill: Vec<Vec<bool>>,
+    nfl: Vec<Vec<i32>>,
+    /// Noise for zero values inside coded bands: RMS = inner/16 of the step.
+    inner: Vec<u32>,
 }
 
 impl Block {
     fn new(ch: usize, nb: usize, m: usize) -> Self {
-        Block { ms: vec![false; nb], zero: vec![vec![true; nb]; ch], sf: vec![vec![0; nb]; ch], q: vec![vec![0; m]; ch] }
+        Block {
+            ms: vec![false; nb],
+            zero: vec![vec![true; nb]; ch],
+            sf: vec![vec![0; nb]; ch],
+            q: vec![vec![0; m]; ch],
+            fill: vec![vec![false; nb]; ch],
+            nfl: vec![vec![0; nb]; ch],
+            inner: vec![0; ch],
+        }
     }
 }
+
+/// Lowest frequency that gets noise inside coded bands (default; the
+/// encoder stores its choice in the header, in units of 250 Hz).
+const INNER_HZ: f64 = 2000.0;
+/// Bands starting above this are never coded or filled.
+const TOP_HZ: f64 = 20000.0;
+const INNER_MAX: u32 = 7;
 // ---------------------------------------------------------------- model
 
 const STEPS: usize = 16;
@@ -73,6 +98,12 @@ struct Model {
     apm: Apm,
     prev: Block,
     prev_sf: Vec<i32>,
+    /// Noise filling on (version 3 and later).
+    nf: bool,
+    fillc: Vec<Ctr>,
+    nflc: Vec<Ctr>,
+    innerc: Vec<Ctr>,
+    prev_nfl: Vec<i32>,
 }
 
 #[inline]
@@ -114,7 +145,30 @@ impl Model {
             apm: Apm::new(32 * STEPS),
             prev: Block::new(ch, nb, m),
             prev_sf: vec![40; ch],
+            nf: true,
+            fillc: vec![Ctr::default(); 2 * MAXB * 2],
+            nflc: vec![Ctr::default(); 2 * 8 * 24 * 2],
+            innerc: vec![Ctr::default(); 2 * 8 * 8],
+            prev_nfl: vec![20; ch],
         }
+    }
+
+    /// Signed value as a zigzag unary code with a gamma escape, contexts
+    /// `ctrs[base + v]` for v < 23.
+    fn code_delta<C: Coder>(c: &mut C, ctrs: &mut [Ctr], base: usize, d: i32) -> i32 {
+        let zz = ((d << 1) ^ (d >> 31)) as u32;
+        let mut v = 0u32;
+        loop {
+            if v == 23 {
+                v += gamma(c, (zz.saturating_sub(v)) as u64) as u32;
+                break;
+            }
+            if Self::direct(c, &mut ctrs[base + v as usize], (zz > v) as u32) == 0 {
+                break;
+            }
+            v += 1;
+        }
+        ((v >> 1) as i32) ^ -((v & 1) as i32)
     }
 
     #[inline]
@@ -163,6 +217,20 @@ impl Model {
         let nb = psy.bands.len();
         let mut last_sf = self.prev_sf.clone();
         let mut first_sf: Vec<Option<i32>> = vec![None; ch];
+        let mut last_nfl = self.prev_nfl.clone();
+        let mut first_nfl: Vec<Option<i32>> = vec![None; ch];
+        if self.nf {
+            for s in 0..ch {
+                // 3-bit binary tree, context: channel slot and previous value
+                let base = (s.min(1) * 8 + self.prev.inner[s] as usize) * 8;
+                let mut node = 1usize;
+                for j in (0..3).rev() {
+                    let bit = Self::direct(c, &mut self.innerc[base + node], (b.inner[s] >> j) & 1);
+                    node = node * 2 + bit as usize;
+                }
+                b.inner[s] = (node - 8) as u32;
+            }
+        }
         for (bi, band) in psy.bands.iter().enumerate() {
             if ch == 2 {
                 let ctx = bi * 2 + self.prev.ms[bi] as usize;
@@ -178,8 +246,31 @@ impl Model {
                     for k in band.start..band.end {
                         b.q[s][k] = 0;
                     }
+                    if self.nf {
+                        let fctx = ((slot * MAXB + bi) * 2) + self.prev.fill[s][bi] as usize;
+                        let f = Self::direct(c, &mut self.fillc[fctx], b.fill[s][bi] as u32) == 1;
+                        b.fill[s][bi] = f;
+                        if f {
+                            // level: delta from this band's level in the last
+                            // block if it was filled, else from the last level
+                            let (pred, kind) = if self.prev.fill[s][bi] {
+                                (self.prev.nfl[s][bi], 1)
+                            } else {
+                                (last_nfl[s], 0)
+                            };
+                            let base = ((kind * 2 + slot) * 8 + (bi / 8).min(7)) * 24;
+                            let d = Self::code_delta(c, &mut self.nflc, base, b.nfl[s][bi] - pred);
+                            let l = pred + d;
+                            b.nfl[s][bi] = l;
+                            last_nfl[s] = l;
+                            first_nfl[s].get_or_insert(l);
+                        }
+                    } else {
+                        b.fill[s][bi] = false;
+                    }
                     continue;
                 }
+                b.fill[s][bi] = false;
                 // scale factor: delta from the last coded one in this channel
                 let d = b.sf[s][bi] - last_sf[s];
                 let zz = ((d << 1) ^ (d >> 31)) as u32;
@@ -233,6 +324,9 @@ impl Model {
         for s in 0..ch {
             if let Some(f) = first_sf[s] {
                 self.prev_sf[s] = f;
+            }
+            if let Some(f) = first_nfl[s] {
+                self.prev_nfl[s] = f;
             }
         }
         let _ = nb;
@@ -558,49 +652,147 @@ fn prepare(original: &[u8]) -> Result<(Prepared, Psys), String> {
     Ok((Prepared { ch, rate: w.sample_rate, frames, kinds, coefs, thr }, psys))
 }
 
+/// Encoder tuning knobs. Defaults are the tuned values; `MAL_TUNE`
+/// (e.g. "nf_gain=0.8,inner_gain=1") overrides them for experiments.
+#[derive(Clone, Copy)]
+struct Tune {
+    /// Energy factor for noise in zero bands.
+    nf_gain: f64,
+    /// Amplitude factor for noise inside coded bands.
+    inner_gain: f64,
+    /// Zero a noise-like band (and fill it) when its energy is below
+    /// pns * threshold (1 = only bands the ear would not hear anyway).
+    pns: f64,
+    /// Fill zero bands above the coding cutoff, up to TOP_HZ.
+    air: bool,
+    /// Zero bands below this frequency stay silent (tonal bass and mids
+    /// do not sound like noise).
+    nf_hz: f64,
+    /// Noise inside coded bands from this frequency up (multiple of 250).
+    inner_hz: f64,
+}
+
+fn tune() -> Tune {
+    let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 6000.0, inner_hz: INNER_HZ };
+    if let Ok(v) = std::env::var("MAL_TUNE") {
+        for kv in v.split(',') {
+            let mut it = kv.splitn(2, '=');
+            let (k, v) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            let x: f64 = v.parse().unwrap_or(f64::NAN);
+            match k {
+                "nf_gain" => t.nf_gain = x,
+                "inner_gain" => t.inner_gain = x,
+                "pns" => t.pns = x,
+                "air" => t.air = x != 0.0,
+                "nf_hz" => t.nf_hz = x,
+                "inner_hz" => t.inner_hz = (x / 250.0).round().clamp(0.0, 255.0) * 250.0,
+                _ => {}
+            }
+        }
+    }
+    t
+}
+
+/// Noise level index for a band of `w` values with energy `e`.
+fn nf_level(e: f64, w: f64) -> i32 {
+    (4.0 * (e / w).sqrt().max(1e-6).log2()).round().clamp(-40.0, 200.0) as i32
+}
+
 /// Quantize one transform (long, or one short window) into `blk`.
-fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: f64, cutoff_hz: f64, rate: u32) {
+#[allow(clippy::too_many_arguments)]
+fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: f64, cutoff_hz: f64, rate: u32, tn: &Tune) {
     let ch = x.len();
     let m = x[0].len();
-    let cutoff = (cutoff_hz / (rate as f64 / 2.0) * m as f64) as usize;
+    let bin = |hz: f64| (hz / (rate as f64 / 2.0) * m as f64) as usize;
+    let cutoff = bin(cutoff_hz);
+    let top = bin(TOP_HZ.min(rate as f64 / 2.0));
+    let inner_bin = bin(tn.inner_hz);
+    let nf_bin = bin(tn.nf_hz);
+    let en = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>();
+    // zeroed-coefficient energy relative to the step, for the inner level
+    let mut inner_sum = vec![0.0f64; ch];
+    let mut inner_n = vec![0usize; ch];
     for (bi, band) in psy.bands.iter().enumerate() {
         let r = band.start..band.end;
         let w = (band.end - band.start) as f64;
         blk.ms[bi] = false;
+        for s in 0..ch {
+            blk.fill[s][bi] = false;
+        }
+        let mut sig: Vec<Vec<f64>> = (0..ch).map(|s| x[s][r.clone()].to_vec()).collect();
         if band.start >= cutoff {
+            // not coded: noise at the band's energy (air), or nothing
+            if ch == 2 {
+                let mm: Vec<f64> = sig[0].iter().zip(&sig[1]).map(|(a, b)| (a + b) / 2.0).collect();
+                let sd: Vec<f64> = sig[0].iter().zip(&sig[1]).map(|(a, b)| (a - b) / 2.0).collect();
+                // keep the channels' correlation: M/S when they are alike
+                if en(&sd) < 0.5 * en(&mm) {
+                    blk.ms[bi] = true;
+                    sig = vec![mm, sd];
+                }
+            }
             for s in 0..ch {
                 blk.zero[s][bi] = true;
                 blk.q[s][r.clone()].iter_mut().for_each(|v| *v = 0);
+                let e = en(&sig[s]) * tn.nf_gain;
+                if tn.air && band.start < top && e > band.ath * 0.25 {
+                    blk.fill[s][bi] = true;
+                    blk.nfl[s][bi] = nf_level(e, w);
+                }
             }
             continue;
         }
-        let mut sig: Vec<Vec<f64>> = (0..ch).map(|s| x[s][r.clone()].to_vec()).collect();
         let mut th: Vec<f64> = (0..ch).map(|s| t[s][bi] * scale).collect();
         if ch == 2 {
             let mm: Vec<f64> = sig[0].iter().zip(&sig[1]).map(|(a, b)| (a + b) / 2.0).collect();
             let sd: Vec<f64> = sig[0].iter().zip(&sig[1]).map(|(a, b)| (a - b) / 2.0).collect();
-            let en = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>();
             let tms = th[0].min(th[1]) / 2.0;
-            let pe_lr = pe(en(&sig[0]), th[0], w) + pe(en(&sig[1]), th[1], w);
-            let pe_ms = pe(en(&mm), tms, w) + pe(en(&sd), tms, w);
-            if pe_ms < pe_lr {
+            let (e0, e1, em, es) = (en(&sig[0]), en(&sig[1]), en(&mm), en(&sd));
+            let pe_lr = pe(e0, th[0], w) + pe(e1, th[1], w);
+            let pe_ms = pe(em, tms, w) + pe(es, tms, w);
+            let silent = e0 <= th[0] * tn.pns && e1 <= th[1] * tn.pns;
+            if if silent { es < 0.5 * em } else { pe_ms < pe_lr } {
                 blk.ms[bi] = true;
                 sig = vec![mm, sd];
                 th = vec![tms, tms];
             }
         }
         for s in 0..ch {
-            match quantize_band(&sig[s], th[s], &mut blk.q[s][r.clone()]) {
+            let e = en(&sig[s]);
+            let res = if e <= th[s] * tn.pns { None } else { quantize_band(&sig[s], th[s], &mut blk.q[s][r.clone()]) };
+            match res {
                 Some(sf) => {
                     blk.zero[s][bi] = false;
                     blk.sf[s][bi] = sf;
+                    if band.start >= inner_bin {
+                        let step = 2f64.powf(sf as f64 / 4.0);
+                        for (k, &v) in r.clone().zip(&sig[s]) {
+                            if blk.q[s][k] == 0 {
+                                inner_sum[s] += (v / step).powi(2);
+                                inner_n[s] += 1;
+                            }
+                        }
+                    }
                 }
                 None => {
                     blk.zero[s][bi] = true;
                     blk.q[s][r.clone()].iter_mut().for_each(|v| *v = 0);
+                    let e = e * tn.nf_gain;
+                    if band.start >= nf_bin && e > band.ath * 0.25 {
+                        blk.fill[s][bi] = true;
+                        blk.nfl[s][bi] = nf_level(e, w);
+                    }
                 }
             }
         }
+    }
+    for s in 0..ch {
+        blk.inner[s] = if inner_n[s] == 0 {
+            0
+        } else {
+            let rms = (inner_sum[s] / inner_n[s] as f64).sqrt() * tn.inner_gain;
+            ((rms * 16.0).round() as u32).min(INNER_MAX)
+        };
     }
 }
 
@@ -641,6 +833,8 @@ fn encode_prepared(p: &Prepared, psys: &Psys, o: &Options) -> Vec<u8> {
     out.extend_from_slice(&(p.frames as u64).to_le_bytes());
     out.extend_from_slice(&(M as u16).to_le_bytes());
     let scale = 10f64.powf(o.noise_db / 10.0);
+    let tn = tune();
+    out.push((tn.inner_hz / 250.0) as u8);
     let mut enc = Encoder::new();
     let mut models = Models::new(ch, psys);
     let mut lblk = Block::new(ch, psys.long.bands.len(), M);
@@ -652,13 +846,13 @@ fn encode_prepared(p: &Prepared, psys: &Psys, o: &Options) -> Vec<u8> {
             for j in 0..NSHORT {
                 let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][j * MS..(j + 1) * MS]).collect();
                 let t: Vec<&[f64]> = (0..ch).map(|s| &bt[s][j * nbs..(j + 1) * nbs]).collect();
-                quantize_into(&mut sblk, &psys.short, &x, &t, scale, o.lowpass_hz, p.rate);
+                quantize_into(&mut sblk, &psys.short, &x, &t, scale, o.lowpass_hz, p.rate, &tn);
                 models.short.code_block(&mut enc, &mut sblk, &psys.short);
             }
         } else {
             let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][..]).collect();
             let t: Vec<&[f64]> = (0..ch).map(|s| &bt[s][..]).collect();
-            quantize_into(&mut lblk, &psys.long, &x, &t, scale, o.lowpass_hz, p.rate);
+            quantize_into(&mut lblk, &psys.long, &x, &t, scale, o.lowpass_hz, p.rate, &tn);
             models.long.code_block(&mut enc, &mut lblk, &psys.long);
         }
     }
@@ -706,13 +900,40 @@ pub fn window_stats(original: &[u8]) -> Result<[usize; 4], String> {
 
 // ---------------------------------------------------------------- decoder
 
-fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>]) {
+/// Deterministic noise for the decoder (xorshift32): the same file always
+/// decodes to the same samples, in the CLI and in the browser.
+struct Noise(u32);
+
+impl Noise {
+    /// Uniform value with unit RMS.
+    #[inline]
+    fn next(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        (x as f64 / u32::MAX as f64 * 2.0 - 1.0) * 3f64.sqrt()
+    }
+}
+
+fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], noise: &mut Noise, inner_bin: usize) {
     let ch = x.len();
     for s in 0..ch {
+        let inner = blk.inner[s] as f64 / 16.0;
         for (bi, band) in psy.bands.iter().enumerate() {
-            let step = if blk.zero[s][bi] { 0.0 } else { 2f64.powf(blk.sf[s][bi] as f64 / 4.0) };
+            if blk.zero[s][bi] {
+                let lvl = if blk.fill[s][bi] { 2f64.powf(blk.nfl[s][bi] as f64 / 4.0) } else { 0.0 };
+                for k in band.start..band.end {
+                    x[s][k] = if lvl > 0.0 { lvl * noise.next() } else { 0.0 };
+                }
+                continue;
+            }
+            let step = 2f64.powf(blk.sf[s][bi] as f64 / 4.0);
+            let fill = if band.start >= inner_bin { inner * step } else { 0.0 };
             for k in band.start..band.end {
-                x[s][k] = blk.q[s][k] as f64 * step;
+                let q = blk.q[s][k];
+                x[s][k] = if q == 0 && fill > 0.0 { fill * noise.next() } else { q as f64 * step };
             }
         }
     }
@@ -756,6 +977,11 @@ pub struct LossyStream<'a> {
     block: usize,
     nblocks: usize,
     done_frames: usize,
+    noise: Noise,
+    /// Header bytes before the coded data.
+    head: usize,
+    inner_long: usize,
+    inner_short: usize,
 }
 
 impl<'a> LossyStream<'a> {
@@ -763,8 +989,9 @@ impl<'a> LossyStream<'a> {
         if data.len() < 21 || &data[0..4] != MAGIC {
             return Err("not a MAL2 file".into());
         }
-        if data[4] != VERSION {
-            return Err(format!("unsupported version {}", data[4]));
+        let version = data[4];
+        if !(2..=VERSION).contains(&version) {
+            return Err(format!("unsupported version {version}"));
         }
         let ch = u16::from_le_bytes([data[5], data[6]]) as usize;
         let rate = u32::from_le_bytes(data[7..11].try_into().unwrap());
@@ -774,12 +1001,24 @@ impl<'a> LossyStream<'a> {
             return Err("corrupt header".into());
         }
         let psys = Psys { long: Psy::new(M, rate.max(8000)), short: Psy::new(MS, rate.max(8000)) };
-        let models = Models::new(ch, &psys);
+        let mut models = Models::new(ch, &psys);
+        models.long.nf = version >= 3;
+        models.short.nf = version >= 3;
+        let (head, inner_hz) = if version >= 3 {
+            if data.len() < 22 {
+                return Err("corrupt header".into());
+            }
+            (22, data[21] as f64 * 250.0)
+        } else {
+            (21, 0.0)
+        };
+        let inner_bin = |m: usize| (inner_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
         let lblk = Block::new(ch, psys.long.bands.len(), M);
         let sblk = Block::new(ch, psys.short.bands.len(), MS);
         Ok(LossyStream {
             info: LossyInfo { channels: ch as u16, sample_rate: rate, frames: frames as u64, block: M },
-            dec: Decoder::new(&data[21..]),
+            dec: Decoder::new(&data[head..]),
+            head,
             psys,
             win: Windows::new(),
             models,
@@ -792,12 +1031,15 @@ impl<'a> LossyStream<'a> {
             block: 0,
             nblocks: frames.div_ceil(M) + 1,
             done_frames: 0,
+            noise: Noise(0x9E37_79B9),
+            inner_long: inner_bin(M),
+            inner_short: inner_bin(MS),
         })
     }
 
     /// Bytes of coded data consumed so far.
     pub fn bytes_read(&self) -> usize {
-        21 + self.dec.bytes_read()
+        self.head + self.dec.bytes_read()
     }
 
     /// Decode one block and append the sample frames it completes
@@ -812,14 +1054,14 @@ impl<'a> LossyStream<'a> {
         if kind == SHORT {
             for j in 0..NSHORT {
                 self.models.short.code_block(&mut self.dec, &mut self.sblk, &self.psys.short);
-                dequantize(&self.sblk, &self.psys.short, &mut self.xs);
+                dequantize(&self.sblk, &self.psys.short, &mut self.xs, &mut self.noise, self.inner_short);
                 for s in 0..ch {
                     self.x[s][j * MS..(j + 1) * MS].copy_from_slice(&self.xs[s]);
                 }
             }
         } else {
             self.models.long.code_block(&mut self.dec, &mut self.lblk, &self.psys.long);
-            dequantize(&self.lblk, &self.psys.long, &mut self.x);
+            dequantize(&self.lblk, &self.psys.long, &mut self.x, &mut self.noise, self.inner_long);
         }
         if self.dec.overrun > 4 {
             return Err("file is truncated".into());
@@ -921,6 +1163,45 @@ mod tests {
         eprintln!("fine: {fine:.1} dB {fine_size} B, normal: {normal:.1} dB {normal_size} B");
         assert!(fine > 55.0, "fine {fine:.1} dB");
         assert!(normal > 15.0 && normal_size < fine_size, "normal {normal:.1} dB");
+    }
+
+    #[test]
+    fn noise_fill_keeps_treble_energy() {
+        // white noise at a coarse setting: most high bands become noise-filled
+        // instead of empty, so the energy above 8 kHz must survive
+        let mut x = 12345u32;
+        let s: Vec<i16> = (0..2 * 44100)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                ((x >> 16) as i32 - 32768) as i16 / 8
+            })
+            .collect();
+        let f = wav16(2, &s);
+        let c = compress(&f, &Options { noise_db: 15.0, lowpass_hz: 12000.0 }).unwrap();
+        assert_eq!(c[4], VERSION);
+        let d = decompress(&c).unwrap();
+        let got: Vec<f64> = d[44..].chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
+        let orig: Vec<f64> = s.iter().map(|&v| v as f64).collect();
+        // energy at 8-18 kHz of the left channel, by MDCT
+        let mdct = Mdct::new(M);
+        let (k0, k1) = (8000 * M / 22050, 18000 * M / 22050);
+        let hp = |v: &[f64]| {
+            let left: Vec<f64> = v.iter().step_by(2).copied().collect();
+            let mut out = vec![0.0; M];
+            let mut e = 0.0;
+            for blk in left.windows(2 * M).step_by(M) {
+                mdct.forward(blk, &mut out);
+                e += out[k0..k1].iter().map(|c| c * c).sum::<f64>();
+            }
+            e
+        };
+        let ratio = hp(&got) / hp(&orig);
+        eprintln!("high-band energy kept: {ratio:.2}");
+        assert!(ratio > 0.6 && ratio < 1.4, "ratio {ratio:.2}");
+        // the same file decodes to the same samples every time
+        assert_eq!(decompress(&c).unwrap(), d);
     }
 
     #[test]

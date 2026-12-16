@@ -50,4 +50,7 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
 - **Not confirmed by listening yet.** Next: a blind listening test by the user (ABX), then more music.
 - The browser player plays `.mal` too (`LossyStream` decodes block by block; the wasm interface picks the format by its magic bytes). Checked: same samples as `mattu-audio ld`.
 - **Plan to beat Opus: [`docs/LOSSY_PLAN.md`](docs/LOSSY_PLAN.md).**
+- 2026-12-16, phase 0 done: `tools/sim_meter.py` (NSIM), `tools/make_testset.py`, `tools/eval_set.py --match`, `tools/abx_kit.py`. Phase 1 done: noise filling, format MAL3 (decoder still reads MAL2). Results in the README. On real music MAL3 is still about one bitrate step behind Opus by NSIM (ahead by NMR).
+- Next: phase 2 (high-band replication), and energy-exact bands (MATTU's band levels wobble ~0.6 dB over time above 4 kHz, Opus's ~0.35 dB). Both need ears to confirm: a blind kit MAL3 vs Opus at the same size is waiting for the user.
+- Encoder knobs for experiments: `MAL_TUNE="nf_hz=6000,inner_gain=0,nf_gain=1,pns=1,air=1,inner_hz=2000"` (defaults shown).
 - Tuning clip: `data/loser60.wav` (seconds 60-120). Validation: `data/loser_first60.wav` (`ffmpeg -t 60 -i data/loser.wav -c:a pcm_s16le data/loser_first60.wav`).

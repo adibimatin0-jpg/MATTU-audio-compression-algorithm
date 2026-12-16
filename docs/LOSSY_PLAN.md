@@ -88,6 +88,12 @@ The phases combined give roughly **30-45% fewer bits at the same quality**, meas
 
 Limits to keep in mind: each phase adds format features, so each one is a new format version (MAL3, MAL4, ...). The player must be rebuilt with each one, and old files stay playable only if we keep the old decoder. Encoding gets slower, especially with trellis quantization and two passes; that is fine for files, but not for live streaming.
 
+## Progress
+
+- **Phase 0, done (2026-12-16).** ViSQOL could not be installed here, so `tools/sim_meter.py` is a home-made ViSQOL-style meter (NSIM on auditory-band spectrograms). There's also a synthetic test set (`tools/make_testset.py`), a runner (`tools/eval_set.py --match`, which compares at Opus's real file size) and a listening-kit tool (`tools/abx_kit.py`). Lesson: Opus overshoots its target bitrate by 20-50% on hard clips, so the size has to be matched before comparing.
+- **Phase 1, done (2026-12-16), format MAL3.** Noise filling for empty bands from 6 kHz up, and noise-only bands above the lowpass up to 20 kHz. On real music it saves 6-11% for the same NSIM, less than the 10-15% expected. Noise inside coded bands and PNS were tried and made things worse. By NSIM, MAL3 is still about one bitrate step behind Opus on real music (96 ≈ Opus 80); by NMR it is ahead. Goal 1 is not reached yet.
+- The measurements point to what's left: above 4 kHz, MATTU's band levels wobble twice as much as Opus's over time. That favours energy-exact bands (Opus's approach: send each band's energy, then its shape) together with phase 2.
+
 ## The player
 
 Done in this step: `player/mattu-player.html` plays `.mal` as well as `.mau`. It picks the format by the file's magic bytes. Every later phase rebuilds the player (`sh player/build.sh`) so it always plays the newest format.

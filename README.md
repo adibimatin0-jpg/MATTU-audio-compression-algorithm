@@ -76,12 +76,13 @@ How it works (`src/lossy/`):
 2. **Psychoacoustic model** (`psy.rs`): masking spread over the Bark scale, tonality from spectral flatness, threshold of hearing. For long blocks the allowed noise is also capped by the quietest of 8 short sub-windows, with forward masking (the ear stays less sensitive just after a loud sound). A 10 dB safety margin below 500 Hz (fading out by 3 kHz) protects the bass.
 3. **Stereo** per band: L/R or M/S, whichever needs fewer bits.
 4. **Quantization** per band with the coarsest step whose noise stays under the allowed noise.
-5. **Context-mixing coder** for window types, flags, scale factors and values (MP3 uses fixed Huffman tables).
-6. **Rate control**: the encoder searches the overall noise level that hits the requested bitrate.
+5. **Noise filling** (format version 3, "MAL3"): a band from 6 kHz up that quantizes to zero sends its loudness (2-3 bits), and the decoder fills it with noise at that loudness instead of leaving a hole. Bands above the lowpass, up to 20 kHz, are sent the same way, so the treble keeps its sizzle. M/S is chosen for such bands when the channels are alike, so the noise keeps the stereo image. The noise is a fixed pseudo-random sequence: a file always decodes to the same samples. MAL2 files still decode.
+6. **Context-mixing coder** for window types, flags, scale factors and values (MP3 uses fixed Huffman tables).
+7. **Rate control**: the encoder searches the overall noise level that hits the requested bitrate.
 
 ### How quality is measured
 
-There is no listening panel here, and ViSQOL/PEAQ could not be installed, so `tools/nmr_meter.py` is an independent **noise-to-mask ratio** meter, the principle behind PEAQ's NMR measures. It is built differently from the encoder's model (FFT instead of MDCT, Schroeder spreading, its own tonality rule), so it does not simply reward what the encoder optimizes. It runs at 2048-sample frames (like PEAQ) and at 256-sample frames (to catch pre-echo). "Bad frames" = frames where some band's noise exceeds the mask by more than 1.5 dB.
+There is no listening panel here, and ViSQOL/PEAQ could not be installed, so there are two home-made meters. `tools/nmr_meter.py` is an independent **noise-to-mask ratio** meter, the principle behind PEAQ's NMR measures. It is built differently from the encoder's model (FFT instead of MDCT, Schroeder spreading, its own tonality rule), so it does not simply reward what the encoder optimizes. It runs at 2048-sample frames (like PEAQ) and at 256-sample frames (to catch pre-echo). "Bad frames" = frames where some band's noise exceeds the mask by more than 1.5 dB.
 
 It ranks known codecs sensibly: MP3 improves steadily with bitrate, and Opus beats MP3, as listening tests do. But it is a model, not ears: **the claims below need a listening test to confirm.** Caveat: the encoder settings were tuned on seconds 60-120 of Loser using this meter; the first 60 s and the other tracks were not used for tuning.
 
@@ -97,6 +98,25 @@ It ranks known codecs sensibly: MP3 improves steadily with bitrate, and Opus bea
 Lower NMR and fewer bad frames are better. By this meter, MATTU reaches MP3 128's quality at about 104-112 kbps, i.e. **13-19% smaller**. Opus (a 2012 codec) is still better than MATTU at 96-128 kbps on Loser (first 60 s, unseen in tuning: Opus 128 -14.89 / 4.1% / -13.19 / 7.8%, MATTU 128 -14.14 / 4.8% / -12.34 / 11.8%) and about even at 192.
 
 Compare yourself: `sh tools/lossy_eval.sh clip.wav` (MP3, Opus and MATTU at 96/128/192 kbps, both meters).
+
+### Second meter and test set (phase 0 of [the plan](docs/LOSSY_PLAN.md))
+
+The NMR meter counts every sample-level difference as noise, so it punishes noise filling even where it sounds right. `tools/sim_meter.py` compares what the ear gets instead: a ViSQOL-style similarity (NSIM, 1.0 = identical) of loudness over time in 32 auditory bands, ignoring what is below the threshold of hearing. It is not calibrated to ViSQOL's MOS scale (ViSQOL itself could not be installed here). It ranks codecs sensibly: MP3 64 < MP3 128 < MP3 192, Opus 64 < 96 < 128, and a 10 kHz lowpass scores badly.
+
+- `tools/make_testset.py data/testset`: 8 synthetic 10 s clips of the classic hard cases (castanets, glockenspiel, harpsichord, applause, wide pad, bass groove, sung vowels, piano). Made from scratch, no licence needed.
+- `tools/eval_set.py data/testset --match`: both meters on every clip; `--match` gives MATTU, per clip, the bitrate Opus really used (Opus overshoots its target by up to 50% on hard clips), so they are compared at the same file size. Real music and synthetic clips are summarized separately: the synthetic ones are sparse and easy for an adaptive coder, so they must not decide.
+- `tools/abx_kit.py`: a blind A/B listening kit (original, A, B, answer file) from any two decoded files.
+
+Results at the same file size as Opus, real music (three 20 s stretches of Loser, 20 s of Brahms). NSIM higher is better, NMR lower is better:
+
+| Opus target | Opus NSIM / NMR | MAL2 NSIM / NMR | **MAL3 NSIM / NMR** |
+|---|---|---|---|
+| 64 kbps | 0.9899 / -9.30 | 0.9804 / -10.07 | **0.9847 / -9.23** |
+| 80 kbps | 0.9938 / -10.89 | 0.9888 / -11.71 | **0.9903 / -11.04** |
+| 96 kbps | 0.9957 / -12.64 | 0.9929 / -13.67 | **0.9936 / -13.14** |
+| 128 kbps | 0.9976 / -15.58 | 0.9967 / -17.29 | **0.9969 / -16.91** |
+
+Noise filling gives MAL3 MAL2's quality for about 11% fewer bits at 64 kbps and 6-7% at 80-96 (by NSIM). The two meters disagree about Opus: by NMR MATTU is ahead, by NSIM Opus is ahead, by roughly one bitrate step (MAL3 at 96 is about Opus at 80). On the synthetic clips MATTU leads by both meters. Tried in phase 1 and not kept: noise inside coded bands (worse by NSIM at every level and start frequency tried), noise in bands below 6 kHz (hurts the bass and mids: narrow tonal bands do not sound like noise), and replacing noise-like bands with noise outright (PNS: worse).
 
 What made the difference (128 kbps, tuning clip, NMR long / bad long / NMR short / bad short; MP3: -12.01 / 8.8% / -10.63 / 19.7%):
 
