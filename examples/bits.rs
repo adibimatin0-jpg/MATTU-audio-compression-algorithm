@@ -12,7 +12,7 @@ fn main() {
     let mut size = 0usize;
     for p in &a[3..] {
         let d = std::fs::read(p).unwrap();
-        let o = Options { noise_db, lowpass_hz };
+        let o = Options::new(noise_db, lowpass_hz);
         let st = bit_stats(&d, &o).unwrap();
         size += compress(&d, &o).unwrap().len();
         for (t, v) in total.iter_mut().zip(st) {

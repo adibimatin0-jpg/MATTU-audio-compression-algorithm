@@ -43,8 +43,9 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
   so pop/rock mixes with vocals still have to come from the user's own files.
 
 - `data/podset`: three 30 s podcast-style mono speech clips (EARS speech, -16 LUFS, one with a music bed). Rebuild with
-  `python3 tools/fetch_podset.py` (needs ffmpeg). Lower split below 64 kbps (3 kHz at 24 kbps): MATTU vs Opus NSIM
-  16: 0.8812 vs 0.9356, 24: 0.9457 vs 0.9591, 32: 0.9641 vs 0.9671, 48: 0.9805 vs 0.9768. A podcast hour at 32 kbps is 14 MB.
+  `python3 tools/fetch_podset.py` (needs ffmpeg). Speech mode below 64 kbps (format version 6; settings in `low_rate_for` and
+  `split_for`): MATTU vs Opus NSIM 16: 0.9326 vs 0.9356, 24: 0.9535 vs 0.9591, 32: 0.9671 vs 0.9671, 48: 0.9817 vs 0.9768.
+  Next for speech: scale factors are now the biggest side cost (LPC envelope?), and a pitch predictor.
 
 ## Next ideas, in order
 

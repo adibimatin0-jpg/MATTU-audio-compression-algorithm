@@ -1,6 +1,7 @@
-//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 4
-//! (MAL3 added noise filling to MAL2, MAL4 high-band replication; version
-//! 2 and 3 files still decode).
+//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 6
+//! (MAL3 added noise filling to MAL2, MAL4 high-band replication, MAL5
+//! coder contexts, version 6 the speech mode's fill-level predictor;
+//! files of versions 2 to 5 still decode).
 //!
 //! Per block of M = 1024 new samples:
 //! 1. Window choice: one long 2048-sample MDCT, or (when a sudden sound is
@@ -18,6 +19,10 @@
 //!    levels are sent; the decoder copies its spectrum from below the split.
 //! 7. Window type, flags, scale factors and quantized values are coded with
 //!    a context-mixing model and the binary arithmetic coder of `cm.rs`.
+//! 8. Speech mode (below 64 kbps, chosen by bitrate): a lower split, coarser
+//!    fill levels, fewer short blocks, and (version 6) fill levels predicted
+//!    from the band below plus the last block's shape, so the treble
+//!    envelope stops eating the budget.
 //!
 //! The bitstream is integer-only; only the reconstruction uses floating point.
 
@@ -32,8 +37,9 @@ use psy::Psy;
 pub const MAGIC: &[u8; 4] = b"MAL2";
 /// Format version written by the encoder. 3 adds noise filling, 4
 /// high-band replication, 5 a stronger coder model (more contexts for
-/// magnitudes, scale factors and signs); the decoder reads 2 to 5.
-pub const VERSION: u8 = 5;
+/// magnitudes, scale factors and signs), 6 a better fill-level predictor
+/// (speech mode); the decoder reads 2 to 6.
+pub const VERSION: u8 = 6;
 pub const M: usize = 1024;
 /// Short transform size and count per block.
 pub const MS: usize = 128;
@@ -119,6 +125,9 @@ struct Model {
     nflc: Vec<Ctr>,
     innerc: Vec<Ctr>,
     prev_nfl: Vec<i32>,
+    /// Version 6: fill levels predicted from the band below plus the last
+    /// block's difference between the two bands.
+    v6: bool,
     /// First bin rebuilt from lower bins (0 = none; version 4).
     split: usize,
     noisyc: Vec<Ctr>,
@@ -173,9 +182,10 @@ impl Model {
             prev_sf: vec![40; ch],
             nf: true,
             fillc: vec![Ctr::default(); 2 * MAXB * 2],
-            nflc: vec![Ctr::default(); 2 * 8 * 24 * 2],
+            nflc: vec![Ctr::default(); 3 * 2 * 8 * 24],
             innerc: vec![Ctr::default(); 2 * 8 * 8],
             prev_nfl: vec![20; ch],
+            v6: true,
             split: 0,
             noisyc: vec![Ctr::default(); 2 * MAXB * 2],
         }
@@ -258,6 +268,7 @@ impl Model {
         let mut first_sf: Vec<Option<i32>> = vec![None; ch];
         let mut last_nfl = self.prev_nfl.clone();
         let mut first_nfl: Vec<Option<i32>> = vec![None; ch];
+        let mut last_fill: Vec<Option<usize>> = vec![None; ch];
         if self.nf {
             c.cat(7);
             for s in 0..ch {
@@ -296,16 +307,21 @@ impl Model {
                         if f {
                             // level: delta from this band's level in the last
                             // block if it was filled, else from the last level
-                            let (pred, kind) = if self.prev.fill[s][bi] {
-                                (self.prev.nfl[s][bi], 1)
-                            } else {
-                                (last_nfl[s], 0)
+                            // (version 6 first: the band below now, plus how
+                            // the two bands differed in the last block)
+                            let (pred, kind) = match last_fill[s] {
+                                Some(lb) if self.v6 && self.prev.fill[s][bi] && self.prev.fill[s][lb] => {
+                                    (last_nfl[s] + self.prev.nfl[s][bi] - self.prev.nfl[s][lb], 2)
+                                }
+                                _ if self.prev.fill[s][bi] => (self.prev.nfl[s][bi], 1),
+                                _ => (last_nfl[s], 0),
                             };
                             let base = ((kind * 2 + slot) * 8 + (bi / 8).min(7)) * 24;
                             let d = Self::code_delta(c, &mut self.nflc, base, b.nfl[s][bi] - pred);
                             let l = pred + d;
                             b.nfl[s][bi] = l;
                             last_nfl[s] = l;
+                            last_fill[s] = Some(bi);
                             first_nfl[s].get_or_insert(l);
                             if self.split > 0 && band.start >= self.split {
                                 let nctx = (slot * MAXB + bi) * 2 + self.prev.noisy[s][bi] as usize;
@@ -580,11 +596,7 @@ fn temporal_slack() -> f64 {
     1.0
 }
 
-fn attack_ratio() -> f64 {
-    6.0
-}
-
-fn choose_windows(samples: &[i32], ch: usize, frames: usize, nblocks: usize) -> Vec<u32> {
+fn choose_windows(samples: &[i32], ch: usize, frames: usize, nblocks: usize, attack_ratio: f64) -> Vec<u32> {
     let seg = MS;
     let nseg = (frames + seg - 1) / seg;
     let mut e = vec![0.0f64; nseg];
@@ -600,7 +612,7 @@ fn choose_windows(samples: &[i32], ch: usize, frames: usize, nblocks: usize) -> 
     for i in 1..nseg {
         let lo = i.saturating_sub(8);
         let avg = e[lo..i].iter().sum::<f64>() / (i - lo) as f64;
-        attack[i] = e[i] > floor && e[i] > attack_ratio() * avg;
+        attack[i] = e[i] > floor && e[i] > attack_ratio * avg;
     }
     let mut short = vec![false; nblocks];
     for (b, sh) in short.iter_mut().enumerate() {
@@ -639,6 +651,36 @@ pub struct Options {
     pub noise_db: f64,
     /// Frequencies above this are dropped.
     pub lowpass_hz: f64,
+    /// Fill level step in quarter-log2 units (1 = finest; coarser saves
+    /// bits at low rates).
+    pub nfl_step: f64,
+    /// Energy jump that switches to short blocks (6 = default; higher means
+    /// fewer short blocks, which cost a lot of side information).
+    pub attack: f64,
+}
+
+impl Options {
+    /// Default settings for a noise scale and lowpass.
+    pub fn new(noise_db: f64, lowpass_hz: f64) -> Self {
+        Options { noise_db, lowpass_hz, nfl_step: 1.0, attack: 6.0 }
+    }
+}
+
+/// Low-rate (speech) settings for a target bitrate: fill level step and
+/// attack ratio. Below 64 kbps the side information (treble envelope,
+/// short-block levels) costs too much of the budget: tuned on data/podset.
+pub fn low_rate_for(kbps: f64) -> (f64, f64) {
+    if kbps <= 20.0 {
+        (4.0, 20.0)
+    } else if kbps <= 28.0 {
+        (3.0, 20.0)
+    } else if kbps <= 40.0 {
+        (2.0, 12.0)
+    } else if kbps <= 56.0 {
+        (1.0, 12.0)
+    } else {
+        (1.0, 6.0)
+    }
 }
 
 /// Lowpass used for a target bitrate (kbps), as common MP3/AAC encoders do.
@@ -659,7 +701,7 @@ pub fn lowpass_for(kbps: f64) -> f64 {
 pub fn split_for(kbps: f64) -> f64 {
     // Below 64 kbps (speech, podcasts) a lower split leaves more bits for the
     // core band: tuned on data/podset (tools/fetch_podset.py).
-    let pts = [(24.0, 3000.0), (32.0, 3500.0), (48.0, 6250.0), (64.0, 7500.0), (80.0, 9000.0), (96.0, 10000.0), (128.0, 11500.0), (192.0, 15000.0), (256.0, 17000.0)];
+    let pts = [(16.0, 2000.0), (24.0, 3500.0), (32.0, 4500.0), (48.0, 6250.0), (64.0, 7500.0), (80.0, 9000.0), (96.0, 10000.0), (128.0, 11500.0), (192.0, 15000.0), (256.0, 17000.0)];
     let hz = if kbps <= pts[0].0 {
         pts[0].1
     } else if kbps >= pts[pts.len() - 1].0 {
@@ -692,7 +734,8 @@ struct Psys {
     short: Psy,
 }
 
-fn prepare(original: &[u8]) -> Result<(Prepared, Psys), String> {
+fn prepare(original: &[u8], attack: f64) -> Result<(Prepared, Psys), String> {
+    let attack = if tune().attack > 0.0 { tune().attack } else { attack };
     let w = wav::parse(original)?;
     let ch = w.channels as usize;
     if ch > 2 {
@@ -707,7 +750,7 @@ fn prepare(original: &[u8]) -> Result<(Prepared, Psys), String> {
         p.noise_off = tune().noise_off;
     }
     let nblocks = frames.div_ceil(M) + 1;
-    let kinds = choose_windows(&w.samples, ch, frames, nblocks);
+    let kinds = choose_windows(&w.samples, ch, frames, nblocks, attack);
     let mut coefs = Vec::with_capacity(nblocks);
     let mut thr = Vec::with_capacity(nblocks);
     let mut seg = vec![0.0; 2 * M];
@@ -819,6 +862,14 @@ struct Tune {
     /// (tone_off + Bark) below their level, noise noise_off below.
     tone_off: f64,
     noise_off: f64,
+    /// Low-rate experiments: bandwidth cap in Hz (0 = TOP_HZ), fill level
+    /// step (quarter-log2 units), and keeping a band's fill level from the
+    /// last block while it moved by at most `nfl_hold`.
+    top: f64,
+    nfl_step: f64,
+    nfl_hold: f64,
+    /// Energy jump that switches to short blocks.
+    attack: f64,
 }
 
 fn tune() -> Tune {
@@ -829,7 +880,7 @@ fn tune() -> Tune {
 fn read_tune() -> Tune {
     let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 6000.0, inner_hz: INNER_HZ, copy: true, split: 0.0, nmode: 0.0,
         rnd: 0.38, tilt_low: 15.0, tilt_high: 3.0, fwd: 0.8, ms_bias: 1.0,
-        tone_off: 11.0, noise_off: 8.0 };
+        tone_off: 11.0, noise_off: 8.0, top: 0.0, nfl_step: 0.0, nfl_hold: 0.0, attack: 0.0 };
     if let Ok(v) = std::env::var("MAL_TUNE") {
         for kv in v.split(',') {
             let mut it = kv.splitn(2, '=');
@@ -851,6 +902,10 @@ fn read_tune() -> Tune {
                 "ms_bias" => t.ms_bias = x,
                 "tone_off" => t.tone_off = x,
                 "noise_off" => t.noise_off = x,
+                "top" => t.top = x,
+                "nfl_step" => t.nfl_step = x,
+                "nfl_hold" => t.nfl_hold = x,
+                "attack" => t.attack = x,
                 "inner_hz" => t.inner_hz = (x / 250.0).round().clamp(0.0, 255.0) * 250.0,
                 _ => {}
             }
@@ -874,8 +929,24 @@ fn flatness_db(v: &[f64]) -> f64 {
 }
 
 /// Noise level index for a band of `w` values with energy `e`.
-fn nf_level(e: f64, w: f64) -> i32 {
-    (4.0 * (e / w).sqrt().max(1e-6).log2()).round().clamp(-40.0, 200.0) as i32
+fn nf_level(e: f64, w: f64, step: f64) -> i32 {
+    let st = step.max(1.0);
+    ((4.0 * (e / w).sqrt().max(1e-6).log2() / st).round() * st).clamp(-40.0, 200.0) as i32
+}
+
+/// Keep a band's fill level from the last block when it barely moved
+/// (encoder only: the coded delta is then 0).
+fn hold_fill(blk: &mut Block, prev: &Block, hold: f64) {
+    if hold <= 0.0 {
+        return;
+    }
+    for s in 0..blk.fill.len() {
+        for bi in 0..blk.fill[s].len() {
+            if blk.fill[s][bi] && prev.fill[s][bi] && ((blk.nfl[s][bi] - prev.nfl[s][bi]).abs() as f64) <= hold {
+                blk.nfl[s][bi] = prev.nfl[s][bi];
+            }
+        }
+    }
 }
 
 /// Quantize one transform (long, or one short window) into `blk`.
@@ -885,7 +956,7 @@ fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: 
     let m = x[0].len();
     let bin = |hz: f64| (hz / (rate as f64 / 2.0) * m as f64) as usize;
     let cutoff = bin(cutoff_hz);
-    let top = bin(TOP_HZ.min(rate as f64 / 2.0));
+    let top = bin(if tn.top > 0.0 { tn.top } else { TOP_HZ }.min(rate as f64 / 2.0));
     let inner_bin = bin(tn.inner_hz);
     let nf_bin = bin(tn.nf_hz);
     let en = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>();
@@ -918,7 +989,7 @@ fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: 
                 let e = en(&sig[s]) * tn.nf_gain;
                 if tn.air && band.start < top && e > band.ath * 0.25 {
                     blk.fill[s][bi] = true;
-                    blk.nfl[s][bi] = nf_level(e, w);
+                    blk.nfl[s][bi] = nf_level(e, w, tn.nfl_step);
                     blk.noisy[s][bi] = false;
                     if tn.copy && tn.nmode > 0.0 {
                         // the decoder copies its own decoded spectrum; the
@@ -974,7 +1045,7 @@ fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: 
                     let e = e * tn.nf_gain;
                     if band.start >= nf_bin && e > band.ath * 0.25 {
                         blk.fill[s][bi] = true;
-                        blk.nfl[s][bi] = nf_level(e, w);
+                        blk.nfl[s][bi] = nf_level(e, w, tn.nfl_step);
                     }
                 }
             }
@@ -1047,7 +1118,7 @@ impl Coder for Stat {
 /// Bytes each part of the bitstream costs for a WAV file at a fixed noise
 /// scale (for tuning the coder; see examples/bits.rs).
 pub fn bit_stats(original: &[u8], o: &Options) -> Result<[f64; 8], String> {
-    let (p, psys) = prepare(original)?;
+    let (p, psys) = prepare(original, o.attack)?;
     let mut st = Stat::default();
     encode_with(&mut st, &p, &psys, o);
     Ok(st.cost.map(|b| b / 8.0))
@@ -1064,7 +1135,10 @@ fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) ->
     out.extend_from_slice(&(p.frames as u64).to_le_bytes());
     out.extend_from_slice(&(M as u16).to_le_bytes());
     let scale = 10f64.powf(o.noise_db / 10.0);
-    let tn = tune();
+    let mut tn = tune();
+    if tn.nfl_step <= 0.0 {
+        tn.nfl_step = o.nfl_step;
+    }
     out.push((tn.inner_hz / 250.0) as u8);
     let cutoff_hz = if tn.split > 0.0 { tn.split } else { o.lowpass_hz };
     let cutoff_hz = (cutoff_hz / 250.0).round().clamp(1.0, 255.0) * 250.0;
@@ -1088,12 +1162,14 @@ fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) ->
                 let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][j * MS..(j + 1) * MS]).collect();
                 let t: Vec<&[f64]> = (0..ch).map(|s| &bt[s][j * nbs..(j + 1) * nbs]).collect();
                 quantize_into(&mut sblk, &psys.short, &x, &t, scale, cutoff_hz, rate, &tn);
+                hold_fill(&mut sblk, &models.short.prev, tn.nfl_hold);
                 models.short.code_block(enc, &mut sblk, &psys.short);
             }
         } else {
             let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][..]).collect();
             let t: Vec<&[f64]> = (0..ch).map(|s| &bt[s][..]).collect();
             quantize_into(&mut lblk, &psys.long, &x, &t, scale, cutoff_hz, rate, &tn);
+            hold_fill(&mut lblk, &models.long.prev, tn.nfl_hold);
             models.long.code_block(enc, &mut lblk, &psys.long);
         }
     }
@@ -1102,14 +1178,15 @@ fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) ->
 
 /// Encode with a fixed noise scale.
 pub fn compress(original: &[u8], o: &Options) -> Result<Vec<u8>, String> {
-    let (p, psys) = prepare(original)?;
+    let (p, psys) = prepare(original, o.attack)?;
     Ok(encode_prepared(&p, &psys, o))
 }
 
 /// Encode at (close to, not above) a target average bitrate in kbps, by
 /// searching the noise scale. Returns the file and the noise scale used.
 pub fn compress_kbps(original: &[u8], kbps: f64) -> Result<(Vec<u8>, f64), String> {
-    let (p, psys) = prepare(original)?;
+    let (nfl_step, attack) = low_rate_for(kbps);
+    let (p, psys) = prepare(original, attack)?;
     let secs = p.frames as f64 / p.rate.max(1) as f64;
     let target = kbps * 1000.0 * secs / 8.0;
     let lowpass_hz = if tune().copy { split_for(kbps) } else { lowpass_for(kbps) };
@@ -1117,7 +1194,7 @@ pub fn compress_kbps(original: &[u8], kbps: f64) -> Result<(Vec<u8>, f64), Strin
     let mut best: Option<(Vec<u8>, f64)> = None;
     for _ in 0..12 {
         let mid = (lo + hi) / 2.0;
-        let f = encode_prepared(&p, &psys, &Options { noise_db: mid, lowpass_hz });
+        let f = encode_prepared(&p, &psys, &Options { noise_db: mid, lowpass_hz, nfl_step, attack });
         if (f.len() as f64) <= target {
             hi = mid;
             best = Some((f, mid));
@@ -1130,7 +1207,7 @@ pub fn compress_kbps(original: &[u8], kbps: f64) -> Result<(Vec<u8>, f64), Strin
 
 /// Window types chosen for a WAV file (for statistics).
 pub fn window_stats(original: &[u8]) -> Result<[usize; 4], String> {
-    let (p, _) = prepare(original)?;
+    let (p, _) = prepare(original, 6.0)?;
     let mut n = [0; 4];
     for &k in &p.kinds {
         n[k as usize] += 1;
@@ -1298,6 +1375,8 @@ impl<'a> LossyStream<'a> {
         models.short.split = split_bin(MS);
         models.long.v5 = version >= 5;
         models.short.v5 = version >= 5;
+        models.long.v6 = version >= 6;
+        models.short.v6 = version >= 6;
         let lblk = Block::new(ch, psys.long.bands.len(), M);
         let sblk = Block::new(ch, psys.short.bands.len(), MS);
         Ok(LossyStream {
@@ -1434,7 +1513,7 @@ mod tests {
             .collect();
         let f = wav16(2, &s);
         let snr = |noise_db: f64| {
-            let c = compress(&f, &Options { noise_db, lowpass_hz: 17000.0 }).unwrap();
+            let c = compress(&f, &Options::new(noise_db, 17000.0)).unwrap();
             let d = decompress(&c).unwrap();
             assert_eq!(d.len(), f.len());
             let got: Vec<i16> = d[44..].chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
@@ -1453,6 +1532,43 @@ mod tests {
     }
 
     #[test]
+    fn speech_mode_low_rate() {
+        // 3 s of a speech-like mono signal: 120 Hz voice with two formants,
+        // syllables at 4 Hz, and a hiss burst every half second
+        let mut rng = Noise(12345);
+        let s: Vec<i16> = (0..3 * 44100)
+            .map(|i| {
+                let t = i as f64 / 44100.0;
+                let syl = (std::f64::consts::PI * 4.0 * t).sin().abs();
+                let mut v = 0.0;
+                for h in 1..60 {
+                    let f = 120.0 * h as f64;
+                    let g = (-((f - 700.0) / 300.0).powi(2)).exp() + 0.5 * (-((f - 2200.0) / 500.0).powi(2)).exp() + 0.02;
+                    v += g * (2.0 * std::f64::consts::PI * f * t).sin();
+                }
+                let hiss = if (t * 2.0).fract() < 0.1 { 1500.0 * rng.next() } else { 0.0 };
+                (2500.0 * syl * v + hiss).clamp(-32000.0, 32000.0) as i16
+            })
+            .collect();
+        let f = wav16(1, &s);
+        // coarser fill levels and fewer short blocks cut the side information
+        let fine = compress(&f, &Options::new(10.0, 2000.0)).unwrap().len();
+        let coarse = compress(&f, &Options { noise_db: 10.0, lowpass_hz: 2000.0, nfl_step: 4.0, attack: 20.0 }).unwrap().len();
+        eprintln!("side info: {fine} B -> {coarse} B");
+        assert!(coarse < fine);
+        let (c, _) = compress_kbps(&f, 16.0).unwrap();
+        assert_eq!(c[4], VERSION);
+        assert!(c.len() as f64 <= 16.0 * 1000.0 * 3.0 / 8.0);
+        let d = decompress(&c).unwrap();
+        assert_eq!(d.len(), f.len());
+        let got: Vec<f64> = d[44..].chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
+        let e = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>();
+        let ratio = e(&mut got.iter().copied()) / e(&mut s.iter().map(|&x| x as f64));
+        eprintln!("16 kbps: {} B, energy ratio {ratio:.2}", c.len());
+        assert!((0.6..1.4).contains(&ratio), "energy ratio {ratio:.2}");
+    }
+
+    #[test]
     fn noise_fill_keeps_treble_energy() {
         // white noise at a coarse setting: most high bands become noise-filled
         // instead of empty, so the energy above 8 kHz must survive
@@ -1466,7 +1582,7 @@ mod tests {
             })
             .collect();
         let f = wav16(2, &s);
-        let c = compress(&f, &Options { noise_db: 15.0, lowpass_hz: 12000.0 }).unwrap();
+        let c = compress(&f, &Options::new(15.0, 12000.0)).unwrap();
         assert_eq!(c[4], VERSION);
         assert_eq!(c[22], (12000 / 250) as u8, "split frequency in the header");
         let d = decompress(&c).unwrap();
@@ -1522,7 +1638,7 @@ mod tests {
         for n in [0usize, 1, 1000, 3000] {
             let s: Vec<i16> = (0..n).map(|i| ((i * 37) % 2000) as i16 - 1000).collect();
             let f = wav16(1, &s);
-            let c = compress(&f, &Options { noise_db: 0.0, lowpass_hz: 17000.0 }).unwrap();
+            let c = compress(&f, &Options::new(0.0, 17000.0)).unwrap();
             assert_eq!(decompress(&c).unwrap().len(), f.len());
         }
     }
