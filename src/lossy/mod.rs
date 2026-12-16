@@ -657,7 +657,9 @@ pub fn lowpass_for(kbps: f64) -> f64 {
 /// Split frequency for a target bitrate (version 4): bands above it are
 /// rebuilt from lower ones, not coded. Tuned with tools/eval_set.py --match.
 pub fn split_for(kbps: f64) -> f64 {
-    let pts = [(64.0, 7500.0), (80.0, 9000.0), (96.0, 10000.0), (128.0, 11500.0), (192.0, 15000.0), (256.0, 17000.0)];
+    // Below 64 kbps (speech, podcasts) a lower split leaves more bits for the
+    // core band: tuned on data/podset (tools/fetch_podset.py).
+    let pts = [(24.0, 3000.0), (32.0, 3500.0), (48.0, 6250.0), (64.0, 7500.0), (80.0, 9000.0), (96.0, 10000.0), (128.0, 11500.0), (192.0, 15000.0), (256.0, 17000.0)];
     let hz = if kbps <= pts[0].0 {
         pts[0].1
     } else if kbps >= pts[pts.len() - 1].0 {

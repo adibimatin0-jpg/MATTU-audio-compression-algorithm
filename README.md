@@ -139,6 +139,18 @@ On the two unseen Loser clips alone (the hard, real CD material) it is a tie wit
 
 So on new material MATTU wins at 96-128 kbps and loses at 64-80. The loss sits almost entirely in one clip, the quiet Debussy passage (0.9821 against 0.9901 at 64 kbps), and in the 4-10 kHz region: MATTU is better than Opus in the bass and mids, worse just below the replication split. It is not the replicated treble: turning replication off, or moving the split to 10 kHz, changes nothing there. Moving the bass/treble margins (tilt 10/0 instead of 15/3) shifts the scores by at most 0.0005, so I did not retune on four clips. What is missing is likely Opus's energy-exact bands: quiet piano partials at 4-8 kHz get zeroed or noise-filled in MATTU, where Opus keeps each band's energy exact. Full pop/rock mixes with vocals are still missing from this set, because the free datasets that have them (MUSDB18, MedleyDB) are on Zenodo, which refuses downloads from this cloud machine.
 
+**Podcasts and speech (`data/podset`, made by `tools/fetch_podset.py`).** Three 30 s mono clips, loudness-normalized to -16 LUFS like a published podcast: two speakers talking freely (EARS studio speech, CC BY-NC 4.0) and one voice over a drum groove 20 dB down, like a music bed. Below 64 kbps the replication split now drops with the bitrate (3 kHz at 24 kbps, 3.5 kHz at 32, 6.25 kHz at 48). That costs nothing in the format: older decoders and the player play these files. At 64 kbps and above the encoder's output is byte-identical to before. At the same file size, NSIM:
+
+| Target (mono) | Opus | MP3 (LAME) | **MATTU** | 1 hour of podcast |
+|---|---|---|---|---|
+| 16 kbps | **0.9356** | 0.7752 (32 kbps, its minimum) | 0.8812 (was 0.8290) | 7 MB |
+| 24 kbps | **0.9591** | 0.7898 (32 kbps) | 0.9457 (was 0.9262) | 11 MB |
+| 32 kbps | **0.9671** | 0.8236 | 0.9641 (was 0.9593) | 14 MB |
+| 48 kbps | 0.9768 | 0.9469 | **0.9805** | 22 MB |
+| 64 kbps | **0.9929** | 0.9884 | 0.9915 | 29 MB |
+
+The uncompressed source is 318 MB an hour (44.1 kHz mono 16-bit), so 48 kbps is 15x smaller and 32 kbps is 22x smaller. MATTU beats MP3 everywhere and is level with Opus from 32 to 64 kbps. It loses clearly at 16-24 kbps, where Opus switches to its speech coder (SILK: linear prediction of the voice), a tool MATTU does not have. Speech-specific tools are the way to go lower: a long-term pitch predictor in the MDCT, or an LPC-based speech mode.
+
 On the synthetic clips MAL4 beats Opus at every rate (0.9953 against 0.9862 at Opus 64). MAL4 at 64 kbps scores like MAL3 at about 80, so the same quality for roughly 20% fewer bits. The NMR meter scores MAL4 much worse (about -5 to -9 at 64-96 kbps). That is expected: rebuilt treble is not the original waveform, and NMR counts any difference as noise. **Caveat:** NSIM only compares loudness in 32 bands over time. It cannot hear whether copied treble has the right timbre inside a band (replication can sound metallic), so listening tests decide.
 
 MAL3 notes:

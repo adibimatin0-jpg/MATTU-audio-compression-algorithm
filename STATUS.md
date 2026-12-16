@@ -42,6 +42,10 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
   The weak spot is 4-10 kHz on quiet piano (not the replication). Zenodo (MUSDB18, MedleyDB) refuses downloads from the cloud machine,
   so pop/rock mixes with vocals still have to come from the user's own files.
 
+- `data/podset`: three 30 s podcast-style mono speech clips (EARS speech, -16 LUFS, one with a music bed). Rebuild with
+  `python3 tools/fetch_podset.py` (needs ffmpeg). Lower split below 64 kbps (3 kHz at 24 kbps): MATTU vs Opus NSIM
+  16: 0.8812 vs 0.9356, 24: 0.9457 vs 0.9591, 32: 0.9641 vs 0.9671, 48: 0.9805 vs 0.9768. A podcast hour at 32 kbps is 14 MB.
+
 ## Next ideas, in order
 
 1. **More real test music**: piano and drums added (`data/realset`); still missing pop/rock mixes with vocals and electronic music. Loser alone can over-fit the tuning, and quieter music has more structure left to find.
