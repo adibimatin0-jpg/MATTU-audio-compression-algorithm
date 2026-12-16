@@ -48,5 +48,6 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
 - `mattu-audio lc in.wav out.mal [kbps]`, `mattu-audio ld in.mal out.wav`. Code in `src/lossy/`.
 - Loser, full song, by `tools/nmr_meter.py`: MATTU 112 kbps beats MP3 128 on all four measures (13% smaller); 104 kbps is about even (19% smaller). Opus is still better at 96-128 kbps.
 - **Not confirmed by listening yet.** Next: a blind listening test by the user (ABX), then more music.
-- Ideas: noise filling for zeroed bands, better rate control (bit reservoir per block), tonality from a real FFT, a `.mal` player in the browser.
+- The browser player plays `.mal` too (`LossyStream` decodes block by block; the wasm interface picks the format by its magic bytes). Checked: same samples as `mattu-audio ld`.
+- **Plan to beat Opus: [`docs/LOSSY_PLAN.md`](docs/LOSSY_PLAN.md).**
 - Tuning clip: `data/loser60.wav` (seconds 60-120). Validation: `data/loser_first60.wav` (`ffmpeg -t 60 -i data/loser.wav -c:a pcm_s16le data/loser_first60.wav`).

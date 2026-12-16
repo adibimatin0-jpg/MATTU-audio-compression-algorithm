@@ -1,0 +1,93 @@
+# Plan: a smaller, better MATTU lossy (`.mal`) that beats Opus
+
+Written 2026-12-16. Starting point: MAL2, the first lossy version.
+
+## Where we stand
+
+Loser (Tame Impala), full song, measured with `tools/nmr_meter.py`. NMR is the noise level against the masking level, in dB; lower is better. "Bad" is the share of frames where at least one band is above the mask.
+
+| kbps | Opus size | Opus NMR | Opus bad | MATTU size | MATTU NMR | MATTU bad |
+|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 1,846,983 | -8.90 | 38.7% | 1,784,363 | -8.37 | 25.8% |
+| 80 | 2,306,517 | -10.64 | 18.6% | 2,230,151 | -9.84 | 18.2% |
+| 96 | 2,772,165 | -12.21 | 12.7% | 2,675,194 | -11.29 | 13.4% |
+| 104 | 3,004,856 | -12.93 | 11.9% | 2,898,448 | -12.01 | 9.8% |
+
+So MATTU at 104 kbps is about 3.5% smaller than Opus 104 and has fewer bad frames. Its average noise, though, is 0.9 dB worse. Overall the two are roughly even, with Opus a little ahead on average quality. **Beating Opus** here means MATTU at a given bitrate matching or beating Opus at a higher one, by every meter we trust and by ear. The goals:
+
+- **Goal 1:** MATTU 80 kbps at least as good as Opus 96 (17% smaller).
+- **Goal 2:** MATTU 96 kbps at least as good as Opus 128.
+
+## Why Opus is good, and where we can do better
+
+Opus (its music layer, CELT) does three things MATTU does not do yet:
+
+1. **It never leaves holes.** It sends each band's energy exactly, and when there are no bits for the detail, it fills the band with folded spectrum or noise at the right loudness. MATTU sets a band to zero when it can't afford it. The ear hears those gaps as "underwater" or "swirly" sound, and that matters most at 64-104 kbps.
+2. **A pitch filter** (pre- and post-filter) for harmonic sounds such as voice and sustained notes.
+3. **Ten years of tuning by ear.**
+
+There are also things MATTU does that Opus cannot:
+
+- **A stronger entropy coder.** MATTU's context-mixing coder adapts to each song. Opus uses fixed probability tables, because it must work packet by packet over a network with no memory between packets. Expected gain: 5-10% of the bits.
+- **Longer windows.** Opus is limited to 20 ms frames because it is built for calls. MATTU uses 2048-sample (46 ms) windows, which code tonal music more efficiently.
+- **No latency limit, so look-ahead encoding.** The encoder can see the whole song: two passes and a smarter way to spread bits across the song.
+
+## The plan, in order of expected gain per week of work
+
+### Phase 0: a measuring stick we can trust (first, and required)
+
+Our NMR meter counts any difference from the original as noise. Phases 1 and 2 add deliberate noise that sounds right but differs sample by sample, and the NMR meter will score that as worse even when it sounds better. Without a better meter we would tune in the wrong direction.
+
+- Build **ViSQOL v3** (Google, open source, audio mode) as the main objective score, and keep NMR to watch for pre-echo.
+- Make a **test set of 8-10 clips**, 20 s each: voice, piano, strings, rock, electronic, applause and castanets (the classic hard cases). Use free-licence music only, so the set can live in the repo.
+- Write `tools/abx_kit.sh`, which makes blind A/B kits like the Loser one in a single command, for checking by ear. Your ears decide each phase.
+
+### Phase 1: noise filling and band energy (biggest gain at 64-104 kbps)
+
+- For every band that quantizes to zero, send its energy (a coarse 1.5 dB step, context-coded, about 2-3 bits) and let the decoder fill it with noise at that energy.
+- Inside coded bands, fill the zeroed bins at the band's leftover energy.
+- Retune the encoder: it can now drop more bands, because a dropped band no longer leaves a hole.
+- **Expected:** same quality at **10-15% fewer bits** at 96-104 kbps, more at 64.
+
+### Phase 2: high-band replication, a form of bandwidth extension (big gain at 64-96 kbps)
+
+- Above a split frequency of about 9-11 kHz, don't code the fine detail. Send only a coarse energy envelope (and tonality flags), and let the decoder rebuild the band by copying the spectrum from below, shaped to that envelope.
+- The cutoff can then go up to 20 kHz without spending bits on it, which removes the dull sound of the current lowpass.
+- **Expected:** a further **15-20%** at 64-96 kbps. This is how HE-AAC beats plain AAC at low bitrates.
+
+### Phase 3: stereo
+
+- Intensity stereo above about 6 kHz: send one channel, plus a left/right balance per band.
+- Better M/S decisions: use the real bit cost from the coder, not the perceptual-entropy estimate.
+- **Expected: 5-8%** on wide stereo mixes.
+
+### Phase 4: smarter encoder (rate-distortion)
+
+- **Trellis quantization:** for each coefficient, also try rounding it down, and keep whichever gives the lowest bits plus weighted noise. Our coder can report the exact bit cost.
+- **Two-pass VBR:** spend bits where the ear notices, with a cap on the bitrate of any 10-second stretch.
+- **TNS (temporal noise shaping):** controls pre-echo without switching to short windows, which cost bits.
+- **Expected: 5-10%.**
+
+### Phase 5: entropy coder contexts
+
+- Add more contexts to the coefficient model: the same bin in the previous block, the other channel's same bin, and the band's tonality.
+- Add a second mixer layer and an SSE stage, as the lossless coder has.
+- **Expected: 3-6%.** Decoding stays far faster than real time (110x now).
+
+### Phase 6: harmonic tools
+
+- A pitch post-filter, like Opus's, or long-term prediction in the MDCT domain for sustained tones and voice.
+- **Expected:** a few percent on average, more on voice and solo instruments.
+
+## Will it beat Opus?
+
+The phases combined give roughly **30-45% fewer bits at the same quality**, measured from today's MAL2. The estimates overlap, so the true total will be lower than their sum. Opus is only a little ahead of us today, so even the low end of that range clears Goal 1. Goal 2 is harder: at 128 kbps Opus is already close to transparent, and there is less left to win. My estimate:
+
+- **Goal 1** (80 beats Opus 96): likely. Phases 0-2 alone should reach it.
+- **Goal 2** (96 beats Opus 128): possible, but only after phases 3-5 and real tuning by ear.
+
+Limits to keep in mind: each phase adds format features, so each one is a new format version (MAL3, MAL4, ...). The player must be rebuilt with each one, and old files stay playable only if we keep the old decoder. Encoding gets slower, especially with trellis quantization and two passes; that is fine for files, but not for live streaming.
+
+## The player
+
+Done in this step: `player/mattu-player.html` plays `.mal` as well as `.mau`. It picks the format by the file's magic bytes. Every later phase rebuilds the player (`sh player/build.sh`) so it always plays the newest format.

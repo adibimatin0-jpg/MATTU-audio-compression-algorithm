@@ -729,55 +729,125 @@ fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>]) {
     }
 }
 
-pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() < 21 || &data[0..4] != MAGIC {
-        return Err("not a MAL2 file".into());
+/// Header of a .mal file.
+#[derive(Clone, Debug)]
+pub struct LossyInfo {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub frames: u64,
+    /// Samples per channel in a coded block.
+    pub block: usize,
+}
+
+/// Block-by-block decoder (used by `decompress` and the browser player).
+pub struct LossyStream<'a> {
+    pub info: LossyInfo,
+    dec: Decoder<'a>,
+    psys: Psys,
+    win: Windows,
+    models: Models,
+    lblk: Block,
+    sblk: Block,
+    /// Overlap carried from the previous block (M per channel).
+    tail: Vec<Vec<f64>>,
+    x: Vec<Vec<f64>>,
+    xs: Vec<Vec<f64>>,
+    y: Vec<f64>,
+    block: usize,
+    nblocks: usize,
+    done_frames: usize,
+}
+
+impl<'a> LossyStream<'a> {
+    pub fn new(data: &'a [u8]) -> Result<Self, String> {
+        if data.len() < 21 || &data[0..4] != MAGIC {
+            return Err("not a MAL2 file".into());
+        }
+        if data[4] != VERSION {
+            return Err(format!("unsupported version {}", data[4]));
+        }
+        let ch = u16::from_le_bytes([data[5], data[6]]) as usize;
+        let rate = u32::from_le_bytes(data[7..11].try_into().unwrap());
+        let frames = u64::from_le_bytes(data[11..19].try_into().unwrap()) as usize;
+        let m = u16::from_le_bytes([data[19], data[20]]) as usize;
+        if !(1..=2).contains(&ch) || m != M || frames > data.len().saturating_mul(4096) {
+            return Err("corrupt header".into());
+        }
+        let psys = Psys { long: Psy::new(M, rate.max(8000)), short: Psy::new(MS, rate.max(8000)) };
+        let models = Models::new(ch, &psys);
+        let lblk = Block::new(ch, psys.long.bands.len(), M);
+        let sblk = Block::new(ch, psys.short.bands.len(), MS);
+        Ok(LossyStream {
+            info: LossyInfo { channels: ch as u16, sample_rate: rate, frames: frames as u64, block: M },
+            dec: Decoder::new(&data[21..]),
+            psys,
+            win: Windows::new(),
+            models,
+            lblk,
+            sblk,
+            tail: vec![vec![0.0; M]; ch],
+            x: vec![vec![0.0; M]; ch],
+            xs: vec![vec![0.0; MS]; ch],
+            y: vec![0.0; 2 * M],
+            block: 0,
+            nblocks: frames.div_ceil(M) + 1,
+            done_frames: 0,
+        })
     }
-    if data[4] != VERSION {
-        return Err(format!("unsupported version {}", data[4]));
+
+    /// Bytes of coded data consumed so far.
+    pub fn bytes_read(&self) -> usize {
+        21 + self.dec.bytes_read()
     }
-    let ch = u16::from_le_bytes([data[5], data[6]]) as usize;
-    let rate = u32::from_le_bytes(data[7..11].try_into().unwrap());
-    let frames = u64::from_le_bytes(data[11..19].try_into().unwrap()) as usize;
-    let m = u16::from_le_bytes([data[19], data[20]]) as usize;
-    if !(1..=2).contains(&ch) || m != M || frames > data.len().saturating_mul(4096) {
-        return Err("corrupt header".into());
-    }
-    let psys = Psys { long: Psy::new(M, rate.max(8000)), short: Psy::new(MS, rate.max(8000)) };
-    let win = Windows::new();
-    let nblocks = frames.div_ceil(M) + 1;
-    let mut dec = Decoder::new(&data[21..]);
-    let mut models = Models::new(ch, &psys);
-    let mut lblk = Block::new(ch, psys.long.bands.len(), M);
-    let mut sblk = Block::new(ch, psys.short.bands.len(), MS);
-    let mut acc = vec![vec![0.0f64; (nblocks + 1) * M]; ch];
-    let mut x = vec![vec![0.0; M]; ch];
-    let mut xs = vec![vec![0.0; MS]; ch];
-    let mut y = vec![0.0; 2 * M];
-    for b in 0..nblocks {
-        let kind = models.code_kind(&mut dec, 0);
+
+    /// Decode one block and append the sample frames it completes
+    /// (interleaved, rounded to 16 bits) to `out`. The first block completes
+    /// none. Returns Ok(false) at the end of the stream.
+    pub fn next_block(&mut self, out: &mut Vec<i32>) -> Result<bool, String> {
+        if self.block >= self.nblocks {
+            return Ok(false);
+        }
+        let ch = self.info.channels as usize;
+        let kind = self.models.code_kind(&mut self.dec, 0);
         if kind == SHORT {
             for j in 0..NSHORT {
-                models.short.code_block(&mut dec, &mut sblk, &psys.short);
-                dequantize(&sblk, &psys.short, &mut xs);
+                self.models.short.code_block(&mut self.dec, &mut self.sblk, &self.psys.short);
+                dequantize(&self.sblk, &self.psys.short, &mut self.xs);
                 for s in 0..ch {
-                    x[s][j * MS..(j + 1) * MS].copy_from_slice(&xs[s]);
+                    self.x[s][j * MS..(j + 1) * MS].copy_from_slice(&self.xs[s]);
                 }
             }
         } else {
-            models.long.code_block(&mut dec, &mut lblk, &psys.long);
-            dequantize(&lblk, &psys.long, &mut x);
+            self.models.long.code_block(&mut self.dec, &mut self.lblk, &self.psys.long);
+            dequantize(&self.lblk, &self.psys.long, &mut self.x);
         }
-        if dec.overrun > 4 {
+        if self.dec.overrun > 4 {
             return Err("file is truncated".into());
         }
+        // Samples [0, M) of this block's output finish block b's region;
+        // output sample t sits at position t + M, so block b completes
+        // t in [(b-1)M, bM).
+        let first = self.block > 0;
+        let n = if first { M.min(self.info.frames as usize - self.done_frames) } else { 0 };
+        let base = out.len();
+        out.resize(base + n * ch, 0);
         for s in 0..ch {
-            win.inverse(kind, &x[s], &mut y);
-            for i in 0..2 * M {
-                acc[s][b * M + i] += y[i];
+            self.win.inverse(kind, &self.x[s], &mut self.y);
+            for i in 0..n {
+                let v = (self.tail[s][i] + self.y[i]).round().clamp(-32768.0, 32767.0);
+                out[base + i * ch + s] = v as i32;
             }
+            self.tail[s].copy_from_slice(&self.y[M..]);
         }
+        self.done_frames += n;
+        self.block += 1;
+        Ok(true)
     }
+}
+
+pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut st = LossyStream::new(data)?;
+    let (ch, rate, frames) = (st.info.channels as usize, st.info.sample_rate, st.info.frames as usize);
     let mut out = Vec::with_capacity(44 + frames * ch * 2);
     let data_len = (frames * ch * 2) as u32;
     out.extend_from_slice(b"RIFF");
@@ -792,11 +862,12 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for t in 0..frames {
-        for s in 0..ch {
-            let v = acc[s][t + M].round().clamp(-32768.0, 32767.0) as i16;
-            out.extend_from_slice(&v.to_le_bytes());
+    let mut buf = Vec::new();
+    while st.next_block(&mut buf)? {
+        for &v in &buf {
+            out.extend_from_slice(&(v as i16).to_le_bytes());
         }
+        buf.clear();
     }
     Ok(out)
 }

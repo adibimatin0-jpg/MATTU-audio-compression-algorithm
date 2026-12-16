@@ -1,5 +1,8 @@
 //! WebAssembly interface for the browser player (`player/`).
 //!
+//! Opens both formats: lossless `.mau` (MAU5) and lossy `.mal` (MAL2),
+//! chosen by the file's magic bytes; `mau_lossy()` says which.
+//!
 //! Plain C-ABI exports, no bindings generator, so the crate keeps zero
 //! dependencies. One file is open at a time:
 //!
@@ -14,10 +17,16 @@
 //! 6. `mau_close()`.
 
 use crate::codec::StreamDecoder;
+use crate::lossy::LossyStream;
 use std::cell::RefCell;
 
+enum Dec {
+    Mau(StreamDecoder<'static>),
+    Mal(LossyStream<'static>),
+}
+
 struct State {
-    dec: StreamDecoder<'static>,
+    dec: Dec,
     input: *mut u8,
     input_len: usize,
     out: Vec<i16>,
@@ -66,7 +75,12 @@ pub extern "C" fn mau_open(ptr: *mut u8, len: usize) -> i32 {
     }
     // SAFETY: the buffer lives until `mau_close`, which drops the decoder first.
     let data: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
-    match StreamDecoder::new(data) {
+    let dec = if data.starts_with(crate::lossy::MAGIC) {
+        LossyStream::new(data).map(Dec::Mal)
+    } else {
+        StreamDecoder::new(data).map(Dec::Mau)
+    };
+    match dec {
         Ok(dec) => {
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
@@ -102,64 +116,80 @@ pub extern "C" fn mau_close() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_channels() -> u32 {
-    with(0, |s| s.dec.info.channels as u32)
+    with(0, |s| match &s.dec { Dec::Mau(d) => d.info.channels as u32, Dec::Mal(d) => d.info.channels as u32 })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_sample_rate() -> u32 {
-    with(0, |s| s.dec.info.sample_rate)
+    with(0, |s| match &s.dec { Dec::Mau(d) => d.info.sample_rate, Dec::Mal(d) => d.info.sample_rate })
 }
 
 /// Total sample frames (f64, exact below 2^53).
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_frames() -> f64 {
-    with(0.0, |s| s.dec.info.frames as f64)
+    with(0.0, |s| match &s.dec { Dec::Mau(d) => d.info.frames as f64, Dec::Mal(d) => d.info.frames as f64 })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_frame_size() -> u32 {
-    with(0, |s| s.dec.info.frame_size as u32)
+    with(0, |s| match &s.dec { Dec::Mau(d) => d.info.frame_size as u32, Dec::Mal(d) => d.info.block as u32 })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_header_len() -> u32 {
-    with(0, |s| s.dec.info.header.len() as u32)
+    with(0, |s| match &s.dec { Dec::Mau(d) => d.info.header.len() as u32, Dec::Mal(_) => 44 })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_header_ptr() -> *const u8 {
-    with(std::ptr::null(), |s| s.dec.info.header.as_ptr())
+    with(std::ptr::null(), |s| match &s.dec { Dec::Mau(d) => d.info.header.as_ptr(), Dec::Mal(_) => std::ptr::null() })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_trailer_len() -> u32 {
-    with(0, |s| s.dec.info.trailer.len() as u32)
+    with(0, |s| match &s.dec { Dec::Mau(d) => d.info.trailer.len() as u32, Dec::Mal(_) => 0 })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_trailer_ptr() -> *const u8 {
-    with(std::ptr::null(), |s| s.dec.info.trailer.as_ptr())
+    with(std::ptr::null(), |s| match &s.dec { Dec::Mau(d) => d.info.trailer.as_ptr(), Dec::Mal(_) => std::ptr::null() })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_crc_expected() -> u32 {
-    with(0, |s| s.dec.info.crc)
+    with(0, |s| match &s.dec { Dec::Mau(d) => d.info.crc, Dec::Mal(_) => 0 })
 }
 
-/// Decode up to `max_frames` coded frames. Returns sample frames decoded.
+/// Decode up to `max_frames` coded frames (lossless), or 4x that many
+/// blocks (lossy, so a call covers a similar stretch of time). Returns
+/// sample frames decoded: 0 at the end, -1 on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_decode(max_frames: u32) -> i32 {
     with(-1, |s| {
         s.out.clear();
         s.frame_bytes.clear();
-        for _ in 0..max_frames.max(1) {
-            let before = s.dec.bytes_read();
+        let ch = match &s.dec {
+            Dec::Mau(d) => d.info.channels as usize,
+            Dec::Mal(d) => d.info.channels as usize,
+        };
+        let steps = match s.dec { Dec::Mau(_) => max_frames.max(1), Dec::Mal(_) => 4 * max_frames.max(1) };
+        for _ in 0..steps {
             s.tmp.clear();
-            match s.dec.next_frame(&mut s.tmp) {
-                Ok(0) => break,
-                Ok(_) => {
+            let r = match &mut s.dec {
+                Dec::Mau(d) => {
+                    let before = d.bytes_read();
+                    d.next_frame(&mut s.tmp).map(|n| (n > 0, d.bytes_read() - before))
+                }
+                Dec::Mal(d) => {
+                    let before = d.bytes_read();
+                    d.next_block(&mut s.tmp).map(|more| (more, d.bytes_read() - before))
+                }
+            };
+            match r {
+                Ok((false, _)) => break,
+                Ok((true, used)) => {
                     s.out.extend(s.tmp.iter().map(|&v| v as i16));
-                    s.frame_bytes.push((s.dec.bytes_read() - before) as u32);
+                    s.frame_bytes.push(used as u32);
                 }
                 Err(e) => {
                     set_error(&e);
@@ -167,8 +197,16 @@ pub extern "C" fn mau_decode(max_frames: u32) -> i32 {
                 }
             }
         }
-        (s.out.len() / s.dec.info.channels as usize) as i32
+        // A lossy call runs at least 4 blocks, so it returns 0 only at the
+        // end (the first block alone completes no samples).
+        (s.out.len() / ch) as i32
     })
+}
+
+/// 1 for a lossy `.mal` file, 0 for lossless `.mau`.
+#[unsafe(no_mangle)]
+pub extern "C" fn mau_lossy() -> i32 {
+    with(0, |s| matches!(s.dec, Dec::Mal(_)) as i32)
 }
 
 #[unsafe(no_mangle)]
@@ -189,12 +227,15 @@ pub extern "C" fn mau_frame_bytes_len() -> u32 {
 /// 1 if the restored WAV's CRC-32 matches the stored one, 0 if not.
 #[unsafe(no_mangle)]
 pub extern "C" fn mau_finish() -> i32 {
-    with(0, |s| match s.dec.finish() {
-        Ok(_) => 1,
+    with(0, |s| match &mut s.dec {
+        Dec::Mal(_) => 1,
+        Dec::Mau(d) => match d.finish() {
+            Ok(_) => 1,
         Err(e) => {
-            set_error(&e);
-            0
-        }
+                set_error(&e);
+                0
+            }
+        },
     })
 }
 

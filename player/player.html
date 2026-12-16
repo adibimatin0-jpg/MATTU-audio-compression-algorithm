@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MATTU Audio player</title>
-<meta name="claude:search" content="A browser player for .mau files made by the MATTU lossless audio codec. Open or drop a file and it decodes in WebAssembly while it plays, drawing the waveform and a bitrate strip as decoding moves along, then checks the CRC to prove the sound is bit-exact. Steel-grey control-panel look with a red playhead; a music player and codec inspector.">
+<meta name="claude:search" content="A browser player for MATTU audio files: lossless .mau and lossy .mal. Open or drop a file and it decodes in WebAssembly while it plays, drawing the waveform and a bitrate strip as decoding moves along; for .mau it then checks the CRC to prove the sound is bit-exact. Steel-grey control-panel look with a red playhead; a music player and codec inspector.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600&family=Inter:wght@400;500;600&display=swap">
 <style>
@@ -70,15 +70,15 @@ kbd{font:inherit;border:1px solid var(--line);border-radius:4px;padding:0 6px;ba
 </head>
 <body>
 <header><div class="wrap">
-  <div class="mark"><i></i>MATTU Audio <span>lossless player</span></div>
+  <div class="mark"><i></i>MATTU Audio <span>player · .mau lossless · .mal lossy</span></div>
   <button class="btn" id="demo" hidden>Play demo</button>
-  <button class="btn solid" id="open">Open .mau file</button>
-  <input type="file" id="file" accept=".mau" hidden>
+  <button class="btn solid" id="open">Open file</button>
+  <input type="file" id="file" accept=".mau,.mal" hidden>
 </div></header>
 
 <main class="wrap">
   <h1 id="title">No file open</h1>
-  <p class="meta" id="meta">Open or drop a file compressed with <code>mattu-audio c</code>.</p>
+  <p class="meta" id="meta">Open or drop a file made with <code>mattu-audio c</code> (lossless .mau) or <code>mattu-audio lc</code> (lossy .mal).</p>
 
   <div class="stage empty" id="stage">
     <canvas id="wave" tabindex="0" role="slider" aria-label="Playback position" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
@@ -86,7 +86,7 @@ kbd{font:inherit;border:1px solid var(--line);border-radius:4px;padding:0 6px;ba
     <div class="ratelab"><span id="ratelab">Bitrate of each coded frame</span><span id="ratenow"></span></div>
     <div id="tip"></div>
     <div class="drop"><div>
-      <strong>Drop a .mau file here</strong>
+      <strong>Drop a .mau or .mal file here</strong>
       <p>It plays while it decodes. Nothing leaves your browser.</p>
       <button class="btn solid" id="open2">Choose a file</button>
     </div></div>
@@ -125,7 +125,7 @@ onmessage = async e => {
   if (w.mau_open(p, bytes.length) !== 0) { postMessage({ type: 'error', msg: err() }); return; }
   const ch = w.mau_channels();
   postMessage({ type: 'meta', ch, rate: w.mau_sample_rate(), frames: w.mau_frames(),
-    frameSize: w.mau_frame_size(), crc: w.mau_crc_expected(),
+    frameSize: w.mau_frame_size(), crc: w.mau_crc_expected(), lossy: w.mau_lossy(),
     extra: w.mau_header_len() + w.mau_trailer_len() });
   const t0 = performance.now();
   let at = 0;
@@ -179,6 +179,7 @@ async function load(buf, name, autoplay = false) {
   $('stage').classList.remove('empty');
   setVerify('–', 'CRC-32 of the whole WAV, checked at the end', false);
   ['ratio','kbps','speed'].forEach(id => $(id).textContent = '–');
+  $('progress').textContent = 'in WebAssembly, in a worker'; $('ratenow').textContent = '';
   let wasm;
   try { wasm = await getWasm(); } catch (e) { return fail(e.message); }
   worker = new Worker(workerUrl);
@@ -204,12 +205,12 @@ function onWorker(e) {
   const m = e.data;
   if (m.type === 'error') return fail(m.msg);
   if (m.type === 'meta') {
-    Object.assign(T, { ch: m.ch, rate: m.rate || 44100, frames: m.frames, frameSize: m.frameSize, crc: m.crc });
+    Object.assign(T, { ch: m.ch, rate: m.rate || 44100, frames: m.frames, frameSize: m.frameSize, crc: m.crc, lossy: !!m.lossy });
     T.pcm = new Int16Array(m.frames * m.ch);
     T.wav = m.extra + 2 * m.frames * m.ch;
     const secs = T.frames / T.rate;
     const chs = T.ch === 1 ? 'mono' : T.ch === 2 ? 'stereo' : T.ch + ' channels';
-    $('meta').textContent = `${fmt(secs)} · ${(T.rate / 1000).toLocaleString('en-US')} kHz · 16-bit ${chs} · ${mb(T.size)}`;
+    $('meta').textContent = `${fmt(secs)} · ${(T.rate / 1000).toLocaleString('en-US')} kHz · 16-bit ${chs} · ${mb(T.size)} · ${T.lossy ? 'lossy .mal' : 'lossless .mau'}`;
     const r = T.size / T.wav;
     $('ratio').textContent = (100 * r).toFixed(1) + '%';
     $('ratiobar').style.width = (100 * r).toFixed(1) + '%';
@@ -219,7 +220,8 @@ function onWorker(e) {
     $('kbpsvs').textContent = `against ${num(raw)} kbps uncompressed`;
     $('wave').setAttribute('aria-valuemax', Math.floor(secs));
     $('play').disabled = T.frames === 0;
-    setVerify('Checking', 'CRC-32 of the whole WAV, checked when decoding ends', false);
+    if (T.lossy) setVerify('Lossy', 'MATTU lossy: sounds like the original, not bit-identical (no CRC)', false);
+    else setVerify('Checking', 'CRC-32 of the whole WAV, checked when decoding ends', false);
     resize();
     if (T.autoplay) play(); // waits for the first second of audio
   }
@@ -240,7 +242,8 @@ function onWorker(e) {
     const secs = T.frames / T.rate;
     $('speed').textContent = m.ms > 0 ? (secs / (m.ms / 1000)).toFixed(1) + '×' : '–';
     $('progress').textContent = `faster than real time · ${fmt(secs)} decoded in ${(m.ms / 1000).toFixed(1)} s`;
-    if (m.ok) setVerify('Bit-exact', `CRC-32 ${(T.crc >>> 0).toString(16).padStart(8, '0')} matches the original WAV`, false);
+    if (T.lossy) setVerify('Lossy', `Decoded in full · ${num(T.size * 8 / secs / 1000)} kbps perceptual coding, not bit-identical`, false);
+    else if (m.ok) setVerify('Bit-exact', `CRC-32 ${(T.crc >>> 0).toString(16).padStart(8, '0')} matches the original WAV`, false);
     else setVerify('Mismatch', m.msg, true);
     if (waiting) { waiting = false; play(); }
     draw();
@@ -440,7 +443,7 @@ document.addEventListener('keydown', e => {
 
 async function openFile(f) {
   if (!f) return;
-  load(await f.arrayBuffer(), f.name.replace(/\.mau$/i, ''));
+  load(await f.arrayBuffer(), f.name.replace(/\.ma[ul]$/i, ''));
 }
 $('open').addEventListener('click', () => $('file').click());
 $('open2').addEventListener('click', () => $('file').click());

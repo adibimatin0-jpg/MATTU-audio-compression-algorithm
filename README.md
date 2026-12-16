@@ -47,14 +47,14 @@ Input: 16-bit PCM WAV, any sample rate, any number of channels. To test a FLAC o
 
 ## Player
 
-Two ways to listen to a `.mau` file. Both start playing at once and decode while they play; neither writes a WAV to disk.
+Two ways to listen to a `.mau` file (the browser player also plays lossy `.mal`). Both start playing at once and decode while they play; neither writes a WAV to disk.
 
-**Browser:** open [`player/mattu-player.html`](player/mattu-player.html) (one self-contained file, works offline and from `file://`) and drop a `.mau` file on it. The decoder is this crate compiled to WebAssembly and runs in a Web Worker, about 13x faster than real time, so a song is fully decoded in a few seconds while it already plays. The page shows:
+**Browser:** open [`player/mattu-player.html`](player/mattu-player.html) (one self-contained file, works offline and from `file://`) and drop a `.mau` or `.mal` file on it. The decoder is this crate compiled to WebAssembly and runs in a Web Worker, about 13x faster than real time, so a song is fully decoded in a few seconds while it already plays. The page shows:
 
 - the waveform, painted as decoding moves along; click or drag to seek (seeking past the decoded part waits for the decoder);
 - a strip with the bitrate of every coded frame (how hard each part of the song was to compress);
 - size against the WAV, average bitrate, decoding speed;
-- the CRC-32 check at the end: **Bit-exact** means the decoded audio and WAV header are identical to the original file.
+- the CRC-32 check at the end: **Bit-exact** means the decoded audio and WAV header are identical to the original file. A `.mal` file shows **Lossy** instead (it has no CRC: it is not meant to be identical). `.mal` decodes about 110x faster than real time.
 
 Keys: Space play/pause, left/right arrows 5 s. Rebuild after codec changes with `sh player/build.sh` (needs `rustup target add wasm32-unknown-unknown`). `player/player.html` is the source; the build inlines `mattu_audio.wasm` into `mattu-player.html`. `sh player/build.sh demo.mau out.html` also inlines a demo track (make one with `tools/make_demo.py`); a `demo.mau` served next to the page works too.
 
