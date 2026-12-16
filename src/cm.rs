@@ -54,6 +54,11 @@ impl Stretch {
 pub trait Coder {
     fn code(&mut self, bit: u32, p16: u32) -> u32;
 
+    /// Category of the bits that follow, for bit accounting (ignored by
+    /// the real coders).
+    #[inline]
+    fn cat(&mut self, _c: usize) {}
+
     /// `n` bits with probability 1/2 each, most significant first.
     fn raw(&mut self, v: u64, n: u32) -> u64 {
         let mut out = 0;
@@ -213,11 +218,16 @@ pub struct Mixer {
     sel: usize,
     pr: i32,
     lr: i32,
+    shift: u32,
 }
 
 impl Mixer {
     pub fn new(n: usize, sets: usize, lr: i32) -> Self {
-        Mixer { n, w: vec![(1 << 16) / n as i32; n * sets], x: vec![0; n], sel: 0, pr: 2048, lr }
+        Self::with_shift(n, sets, lr, 10)
+    }
+    /// Learning rate lr / 2^(shift - 10) relative to `new`.
+    pub fn with_shift(n: usize, sets: usize, lr: i32, shift: u32) -> Self {
+        Mixer { n, w: vec![(1 << 16) / n as i32; n * sets], x: vec![0; n], sel: 0, pr: 2048, lr, shift }
     }
     #[inline]
     pub fn set_input(&mut self, i: usize, st: i32) {
@@ -237,7 +247,7 @@ impl Mixer {
         let err = (((bit as i32) << 12) - self.pr) * self.lr;
         let w = &mut self.w[self.sel..self.sel + self.n];
         for (wi, &xi) in w.iter_mut().zip(&self.x) {
-            *wi += (xi * err) >> 10;
+            *wi += (xi * err) >> self.shift;
         }
     }
 }

@@ -30,9 +30,10 @@ use mdct::Mdct;
 use psy::Psy;
 
 pub const MAGIC: &[u8; 4] = b"MAL2";
-/// Format version written by the encoder. 3 adds noise filling, 4 adds
-/// high-band replication; the decoder still reads versions 2 and 3.
-pub const VERSION: u8 = 4;
+/// Format version written by the encoder. 3 adds noise filling, 4
+/// high-band replication, 5 a stronger coder model (more contexts for
+/// magnitudes, scale factors and signs); the decoder reads 2 to 5.
+pub const VERSION: u8 = 5;
 pub const M: usize = 1024;
 /// Short transform size and count per block.
 pub const MS: usize = 128;
@@ -100,6 +101,15 @@ struct Model {
     c3: Vec<Ctr>,
     c4: Vec<Ctr>,
     mixer: Mixer,
+    /// Version 5 coder model (else the version 2-4 one).
+    v5: bool,
+    c5: Vec<Ctr>,
+    c6: Vec<Ctr>,
+    mixer5: Mixer,
+    sfc1: Vec<Ctr>,
+    sfc2: Vec<Ctr>,
+    sfmix: Mixer,
+    signc: Vec<Ctr>,
     apm: Apm,
     prev: Block,
     prev_sf: Vec<i32>,
@@ -150,6 +160,14 @@ impl Model {
             c3: vec![Ctr::default(); 2 * 16 * 16 * STEPS],
             c4: vec![Ctr::default(); MAXB * 32 * STEPS],
             mixer: Mixer::new(5, 2 * STEPS, 2),
+            v5: true,
+            c5: vec![Ctr::default(); 2 * 24 * 16 * STEPS],
+            c6: vec![Ctr::default(); 16 * 8 * 8 * STEPS],
+            mixer5: Mixer::with_shift(7, 4 * 2 * STEPS, 1, 11),
+            sfc1: vec![Ctr::default(); 2 * 10 * 24],
+            sfc2: vec![Ctr::default(); 2 * 9 * 10 * 24],
+            sfmix: Mixer::new(4, 2 * 24, 2),
+            signc: vec![Ctr::default(); 2 * 3 * 3 * 3 * 2 * 2],
             apm: Apm::new(32 * STEPS),
             prev: Block::new(ch, nb, m),
             prev_sf: vec![40; ch],
@@ -188,29 +206,38 @@ impl Model {
         b
     }
 
-    fn code_mag<C: Coder>(&mut self, c: &mut C, mag: u32, ctx: [usize; 4], slot: usize, a2: usize) -> u32 {
+    /// Magnitude as unary steps with a gamma escape. ctx[0..4] are the
+    /// version 2-4 contexts; version 5 adds ctx[4..6] and picks the mixer
+    /// weights by `msel` (the previous value, up to 3) too.
+    fn code_mag<C: Coder>(&mut self, c: &mut C, mag: u32, ctx: [usize; 6], slot: usize, a2: usize, msel: usize) -> u32 {
+        let n = if self.v5 { 6 } else { 4 };
         let mut v = 0u32;
         for step in 0..STEPS {
             if step == STEPS - 1 {
                 return v + gamma(c, (mag.saturating_sub(v)) as u64) as u32;
             }
-            let i1 = ctx[0] * STEPS + step;
-            let i2 = ctx[1] * STEPS + step;
-            let i3 = ctx[2] * STEPS + step;
-            let i4 = ctx[3] * STEPS + step;
-            let ps = [self.c1[i1].p(), self.c2[i2].p(), self.c3[i3].p(), self.c4[i4].p()];
-            for (k, &p) in ps.iter().enumerate() {
-                self.mixer.set_input(k, self.st.get((p >> 4) as i32));
+            let idx: [usize; 6] = std::array::from_fn(|j| ctx[j] * STEPS + step);
+            let mut ps = [0u32; 6];
+            for (j, t) in [&self.c1, &self.c2, &self.c3, &self.c4, &self.c5, &self.c6].into_iter().take(n).enumerate() {
+                ps[j] = t[idx[j]].p();
             }
-            self.mixer.set_input(4, 256);
-            let pm = self.mixer.mix(slot * STEPS + step);
+            let mixer = if self.v5 { &mut self.mixer5 } else { &mut self.mixer };
+            for (k, &p) in ps.iter().take(n).enumerate() {
+                mixer.set_input(k, self.st.get((p >> 4) as i32));
+            }
+            mixer.set_input(n, 256);
+            let pm = if self.v5 { mixer.mix((msel * 2 + slot) * STEPS + step) } else { mixer.mix(slot * STEPS + step) };
             let pa = self.apm.refine(self.st.get(pm), a2.min(31) * STEPS + step);
             let p = ((pm + 3 * pa) >> 2).clamp(1, 4095) as u32;
             let bit = c.code((mag > v) as u32, p << 4);
-            for (t, i) in [(&mut self.c1, i1), (&mut self.c2, i2), (&mut self.c3, i3), (&mut self.c4, i4)] {
-                t[i].update(bit, 255);
+            for (j, t) in [&mut self.c1, &mut self.c2, &mut self.c3, &mut self.c4, &mut self.c5, &mut self.c6]
+                .into_iter()
+                .take(n)
+                .enumerate()
+            {
+                t[idx[j]].update(bit, 255);
             }
-            self.mixer.update(bit);
+            mixer.update(bit);
             self.apm.update(bit, 6);
             if bit == 0 {
                 return v;
@@ -226,10 +253,13 @@ impl Model {
         let mlen = b.q[0].len();
         let nb = psy.bands.len();
         let mut last_sf = self.prev_sf.clone();
+        let mut last_band: Vec<Option<usize>> = vec![None; ch];
+        let mut last_d = vec![0i32; ch];
         let mut first_sf: Vec<Option<i32>> = vec![None; ch];
         let mut last_nfl = self.prev_nfl.clone();
         let mut first_nfl: Vec<Option<i32>> = vec![None; ch];
         if self.nf {
+            c.cat(7);
             for s in 0..ch {
                 // 3-bit binary tree, context: channel slot and previous value
                 let base = (s.min(1) * 8 + self.prev.inner[s] as usize) * 8;
@@ -243,6 +273,7 @@ impl Model {
         }
         for (bi, band) in psy.bands.iter().enumerate() {
             if ch == 2 {
+                c.cat(1);
                 let ctx = bi * 2 + self.prev.ms[bi] as usize;
                 b.ms[bi] = Self::direct(c, &mut self.ms[ctx], b.ms[bi] as u32) == 1;
             }
@@ -250,6 +281,7 @@ impl Model {
                 let slot = s.min(1);
                 let prev_band_zero = bi == 0 || b.zero[s][bi - 1];
                 let zctx = ((slot * MAXB + bi) * 2 + self.prev.zero[s][bi] as usize) * 2 + prev_band_zero as usize;
+                c.cat(2);
                 let z = Self::direct(c, &mut self.zero[zctx], b.zero[s][bi] as u32) == 1;
                 b.zero[s][bi] = z;
                 if z {
@@ -257,6 +289,7 @@ impl Model {
                         b.q[s][k] = 0;
                     }
                     if self.nf {
+                        c.cat(6);
                         let fctx = ((slot * MAXB + bi) * 2) + self.prev.fill[s][bi] as usize;
                         let f = Self::direct(c, &mut self.fillc[fctx], b.fill[s][bi] as u32) == 1;
                         b.fill[s][bi] = f;
@@ -286,17 +319,45 @@ impl Model {
                 }
                 b.fill[s][bi] = false;
                 // scale factor: delta from the last coded one in this channel
+                c.cat(3);
                 let d = b.sf[s][bi] - last_sf[s];
                 let zz = ((d << 1) ^ (d >> 31)) as u32;
                 let bucket = (bi / 8).min(7);
+                // version 5 evidence: how the step moved between the same two
+                // bands in the last block, and the last step change here
+                let pd = match last_band[s] {
+                    Some(li) if !self.prev.zero[s][bi] && !self.prev.zero[s][li] => {
+                        (self.prev.sf[s][bi] - self.prev.sf[s][li]).clamp(-4, 4) + 5
+                    }
+                    _ => 0,
+                } as usize;
+                let ld = (last_d[s].clamp(-4, 4) + 4) as usize;
                 let mut v = 0u32;
                 loop {
                     if v == 23 {
                         v += gamma(c, (zz.saturating_sub(v)) as u64) as u32;
                         break;
                     }
-                    let ctr = &mut self.sf[(slot * 8 + bucket) * 24 + v as usize];
-                    if Self::direct(c, ctr, (zz > v) as u32) == 0 {
+                    let i0 = (slot * 8 + bucket) * 24 + v as usize;
+                    let bit = if self.v5 {
+                        let i1 = (slot * 10 + pd) * 24 + v as usize;
+                        let i2 = ((slot * 9 + ld) * 10 + pd) * 24 + v as usize;
+                        let ps = [self.sf[i0].p(), self.sfc1[i1].p(), self.sfc2[i2].p()];
+                        for (k, &p) in ps.iter().enumerate() {
+                            self.sfmix.set_input(k, self.st.get((p >> 4) as i32));
+                        }
+                        self.sfmix.set_input(3, 256);
+                        let pm = self.sfmix.mix(slot * 24 + v as usize);
+                        let bit = c.code((zz > v) as u32, (pm.clamp(1, 4095) as u32) << 4);
+                        self.sf[i0].update(bit, 60);
+                        self.sfc1[i1].update(bit, 60);
+                        self.sfc2[i2].update(bit, 60);
+                        self.sfmix.update(bit);
+                        bit
+                    } else {
+                        Self::direct(c, &mut self.sf[i0], (zz > v) as u32)
+                    };
+                    if bit == 0 {
                         break;
                     }
                     v += 1;
@@ -305,8 +366,12 @@ impl Model {
                 let sf = last_sf[s] + d;
                 b.sf[s][bi] = sf;
                 last_sf[s] = sf;
+                last_band[s] = Some(bi);
+                last_d[s] = d;
                 first_sf[s].get_or_insert(sf);
-                // coefficients
+                // coefficients. Version 5: the last block's values at this band,
+                // rescaled to this block's step (quarter-log2 units)
+                let rescale = if self.prev.zero[s][bi] { None } else { Some(self.prev.sf[s][bi] - b.sf[s][bi]) };
                 for k in band.start..band.end {
                     let q = &b.q[s];
                     let a1 = if k > 0 { q[k - 1].unsigned_abs() as usize } else { 0 };
@@ -317,18 +382,44 @@ impl Model {
                         + if k + 1 < mlen { pq[k + 1].unsigned_abs() as usize } else { 0 };
                     let ot = if s == 1 { b.q[0][k].unsigned_abs() as usize } else { 0 };
                     let (a1c, a2c, pvc, otc) = (a1.min(15), a2.min(31), pv.min(31), ot.min(15));
+                    // expected magnitude from the last block: pv/4 x 2^(rescale/4),
+                    // as a class 2..23 of half-octaves (0 = no data, 1 = zero)
+                    let ec = match rescale {
+                        None => 0,
+                        Some(_) if pv == 0 => 1,
+                        Some(r) => {
+                            let l = 4.0 * (pv as f64 / 4.0).log2() + r as f64;
+                            ((l / 2.0).round() as i32 + 8).clamp(2, 23) as usize
+                        }
+                    };
                     let ctx = [
                         bi * 32 + a2c,
                         pvc * 16 + a1c,
                         (slot * 16 + otc) * 16 + a1c,
                         bi * 32 + pvc,
+                        (slot * 24 + ec) * 16 + a1c,
+                        (a1c * 8 + (a2 - a1).min(7)) * 8 + (pq[k].unsigned_abs() as usize).min(7),
                     ];
                     let mag = b.q[s][k].unsigned_abs();
-                    let mag = self.code_mag(c, mag, ctx, slot, a2c);
+                    c.cat(4);
+                    let mag = self.code_mag(c, mag, ctx, slot, a2c, a1.min(3));
                     let val = if mag == 0 {
                         0
                     } else {
-                        let neg = c.code((b.q[s][k] < 0) as u32, 32768);
+                        c.cat(5);
+                        let neg_bit = (b.q[s][k] < 0) as u32;
+                        let neg = if self.v5 {
+                            // signs: last block's at this bin, the previous bin's,
+                            // and the other channel's (the strongest)
+                            let sg = |v: i32| (v.signum() + 1) as usize;
+                            let ps = sg(self.prev.q[s][k]);
+                            let ls = if k > band.start { sg(b.q[s][k - 1]) } else { 1 };
+                            let os = if s == 1 { sg(b.q[0][k]) } else { 1 };
+                            let sctx = ((((slot * 3 + ps) * 3 + ls) * 3 + os) * 2 + b.ms[bi] as usize) * 2 + (k & 1);
+                            Self::direct(c, &mut self.signc[sctx], neg_bit)
+                        } else {
+                            c.code(neg_bit, 32768)
+                        };
                         if neg == 1 { -(mag as i32) } else { mag as i32 }
                     };
                     b.q[s][k] = val;
@@ -925,6 +1016,43 @@ impl Models {
 }
 
 fn encode_prepared(p: &Prepared, psys: &Psys, o: &Options) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    let mut out = encode_with(&mut enc, p, psys, o);
+    out.extend_from_slice(&enc.finish());
+    out
+}
+
+/// Bit accounting: ideal cost of every coded decision, by category.
+pub const STAT_NAMES: [&str; 8] = ["window", "ms", "zero", "scale", "magnitude", "sign", "fill", "other"];
+
+#[derive(Default)]
+struct Stat {
+    cost: [f64; 8],
+    cat: usize,
+}
+
+impl Coder for Stat {
+    fn code(&mut self, bit: u32, p16: u32) -> u32 {
+        let p = p16.clamp(1, 65535) as f64 / 65536.0;
+        self.cost[self.cat] -= if bit != 0 { p.log2() } else { (1.0 - p).log2() };
+        bit
+    }
+    fn cat(&mut self, c: usize) {
+        self.cat = c;
+    }
+}
+
+/// Bytes each part of the bitstream costs for a WAV file at a fixed noise
+/// scale (for tuning the coder; see examples/bits.rs).
+pub fn bit_stats(original: &[u8], o: &Options) -> Result<[f64; 8], String> {
+    let (p, psys) = prepare(original)?;
+    let mut st = Stat::default();
+    encode_with(&mut st, &p, &psys, o);
+    Ok(st.cost.map(|b| b / 8.0))
+}
+
+/// Header bytes; the coded data goes into `enc`.
+fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) -> Vec<u8> {
     let ch = p.ch;
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
@@ -939,7 +1067,6 @@ fn encode_prepared(p: &Prepared, psys: &Psys, o: &Options) -> Vec<u8> {
     let cutoff_hz = if tn.split > 0.0 { tn.split } else { o.lowpass_hz };
     let cutoff_hz = (cutoff_hz / 250.0).round().clamp(1.0, 255.0) * 250.0;
     out.push(if tn.copy { (cutoff_hz / 250.0) as u8 } else { 0 });
-    let mut enc = Encoder::new();
     let mut models = Models::new(ch, psys);
     // same bin arithmetic as the decoder (rates under 8 kHz count as 8 kHz)
     let rate = p.rate.max(8000);
@@ -952,22 +1079,22 @@ fn encode_prepared(p: &Prepared, psys: &Psys, o: &Options) -> Vec<u8> {
     let mut sblk = Block::new(ch, psys.short.bands.len(), MS);
     let nbs = psys.short.bands.len();
     for ((bc, bt), &kind) in p.coefs.iter().zip(&p.thr).zip(&p.kinds) {
-        models.code_kind(&mut enc, kind);
+        enc.cat(0);
+        models.code_kind(enc, kind);
         if kind == SHORT {
             for j in 0..NSHORT {
                 let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][j * MS..(j + 1) * MS]).collect();
                 let t: Vec<&[f64]> = (0..ch).map(|s| &bt[s][j * nbs..(j + 1) * nbs]).collect();
                 quantize_into(&mut sblk, &psys.short, &x, &t, scale, cutoff_hz, rate, &tn);
-                models.short.code_block(&mut enc, &mut sblk, &psys.short);
+                models.short.code_block(enc, &mut sblk, &psys.short);
             }
         } else {
             let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][..]).collect();
             let t: Vec<&[f64]> = (0..ch).map(|s| &bt[s][..]).collect();
             quantize_into(&mut lblk, &psys.long, &x, &t, scale, cutoff_hz, rate, &tn);
-            models.long.code_block(&mut enc, &mut lblk, &psys.long);
+            models.long.code_block(enc, &mut lblk, &psys.long);
         }
     }
-    out.extend_from_slice(&enc.finish());
     out
 }
 
@@ -1167,6 +1294,8 @@ impl<'a> LossyStream<'a> {
         let inner_bin = |m: usize| (inner_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
         models.long.split = split_bin(M);
         models.short.split = split_bin(MS);
+        models.long.v5 = version >= 5;
+        models.short.v5 = version >= 5;
         let lblk = Block::new(ch, psys.long.bands.len(), M);
         let sblk = Block::new(ch, psys.short.bands.len(), MS);
         Ok(LossyStream {

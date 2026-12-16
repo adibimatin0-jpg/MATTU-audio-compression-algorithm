@@ -98,6 +98,8 @@ Limits to keep in mind: each phase adds format features, so each one is a new fo
 
 - **Phases 3 and 4, done (2026-12-16), encoder only.** Intensity stereo and rate-distortion quantization were built and measured. Neither helped, so both were removed; details in the README. Retuning the psychoacoustic settings against the NSIM meter (bass margin, treble allowance, masking offsets) did help, and the gain held on music the tuning never saw. MATTU now beats Opus at the same size at 64-128 kbps on unseen clips on average, and ties it on the hard real-CD material. That is a 5-10% gain, below the 5-8% (stereo) plus 5-10% (encoder) the plan expected. Goal 1 is still open: MATTU 80 kbps scores 0.9942 against Opus 96's 0.9950.
 
+- **Phase 5, done (2026-12-16), format MAL5.** More contexts for magnitudes, scale factors and signs: 1.0% smaller on real music at identical sound, below the 3-6% expected. A bit-accounting tool (`examples/bits.rs`) shows the split: magnitudes 60%, signs 18%, scale factors 15%. The coder was already close to what these contexts can predict. Goal 1 is still open: MATTU 80 kbps scores 0.9943 against Opus 96's 0.9950 on unseen music.
+
 ## The player
 
 Done in this step: `player/mattu-player.html` plays `.mal` as well as `.mau`. It picks the format by the file's magic bytes. Every later phase rebuilds the player (`sh player/build.sh`) so it always plays the newest format.
