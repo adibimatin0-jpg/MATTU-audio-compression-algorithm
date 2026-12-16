@@ -96,6 +96,8 @@ Limits to keep in mind: each phase adds format features, so each one is a new fo
 
 - **Phase 2, done (2026-12-16), format MAL4.** High-band replication above a split that depends on the bitrate (7.5 kHz at 64 kbps up to 15 kHz at 192). By NSIM on real music at Opus's file size it ties Opus at 64 and 128 kbps and is slightly behind at 80 and 96. It beats Opus on every synthetic clip. It saves about 20% against MAL3 for the same score, within the 15-20% expected. Goal 1 (80 kbps as good as Opus 96) is still not reached: MAL4 80 scores 0.9925 against Opus 96's 0.9957. Not confirmed by ear yet.
 
+- **Phases 3 and 4, done (2026-12-16), encoder only.** Intensity stereo and rate-distortion quantization were built and measured. Neither helped, so both were removed; details in the README. Retuning the psychoacoustic settings against the NSIM meter (bass margin, treble allowance, masking offsets) did help, and the gain held on music the tuning never saw. MATTU now beats Opus at the same size at 64-128 kbps on unseen clips on average, and ties it on the hard real-CD material. That is a 5-10% gain, below the 5-8% (stereo) plus 5-10% (encoder) the plan expected. Goal 1 is still open: MATTU 80 kbps scores 0.9942 against Opus 96's 0.9950.
+
 ## The player
 
 Done in this step: `player/mattu-player.html` plays `.mal` as well as `.mau`. It picks the format by the file's magic bytes. Every later phase rebuilds the player (`sh player/build.sh`) so it always plays the newest format.

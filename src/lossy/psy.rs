@@ -22,6 +22,10 @@ pub struct Band {
 
 pub struct Psy {
     pub bands: Vec<Band>,
+    /// Masking offsets in dB: (tone_off + Bark) for a tone, noise_off for
+    /// noise (defaults 14.5 and 5.5; the encoder may change them).
+    pub tone_off: f64,
+    pub noise_off: f64,
     /// spread[i][j]: fraction of band j's energy that masks band i.
     spread: Vec<Vec<f64>>,
 }
@@ -80,7 +84,7 @@ impl Psy {
                     .collect()
             })
             .collect();
-        Psy { bands, spread }
+        Psy { bands, spread, tone_off: 14.5, noise_off: 5.5 }
     }
 
     /// Band energies and masking thresholds of one block.
@@ -101,7 +105,7 @@ impl Psy {
             // spectral flatness in dB: 0 for noise, very negative for a tone
             let sfm_db = 10.0 / std::f64::consts::LN_10 * (logsum / w - (sum / w).ln());
             let tonal = (sfm_db / -25.0).clamp(0.0, 1.0);
-            offset[i] = tonal * (14.5 + b.bark) + (1.0 - tonal) * 5.5;
+            offset[i] = tonal * (self.tone_off + b.bark) + (1.0 - tonal) * self.noise_off;
         }
         let thr = (0..nb)
             .map(|i| {

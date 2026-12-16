@@ -117,6 +117,17 @@ Results at the same file size as Opus, real music (three 20 s stretches of Loser
 | 96 kbps | 0.9957 | 0.9929 | 0.9936 | **0.9952** |
 | 128 kbps | 0.9976 | 0.9967 | 0.9969 | **0.9976** (tie) |
 
+**Encoder retune (phases 3-4, same MAL4 format):** a stricter bass margin (15 dB instead of 10), 3 dB more noise allowed above 8 kHz, and new masking offsets (tones 11 + Bark dB, noise 8 dB, instead of 14.5 + Bark and 5.5). These were tuned on the clips above, so they were checked on clips the tuning never saw (`data/valset`: Loser at 1:35 and 3:15, plus 20 s of two Creative Commons tracks from librosa):
+
+| Opus target | Opus | MAL4 before retune | **MAL4 retuned** |
+|---|---|---|---|
+| 64 kbps | 0.9889 | 0.9900 | **0.9914** |
+| 80 kbps | 0.9929 | 0.9929 | **0.9942** |
+| 96 kbps | 0.9950 | 0.9949 | **0.9958** |
+| 128 kbps | 0.9974 | 0.9975 | **0.9980** |
+
+On the two unseen Loser clips alone (the hard, real CD material) it is a tie with Opus, not a win: ahead at 64 kbps, level at 80, within ±0.0005 either way at 96-128. The two library tracks (22 kHz mono sources, easy) put it ahead on average. Tried in phases 3-4 and not kept: intensity stereo (it triggered in 13% of M/S bands, but almost only where the side channel was inaudible anyway, so there was no measurable gain); rate-distortion quantization, i.e. dropping ±1 values while a band's noise stays under its threshold (worse at every strength: it takes bits from where the rate control wants them); quantizer rounding 0.30-0.50 (0.38 stays); M/S bias; forward masking 0.6-0.9.
+
 On the synthetic clips MAL4 beats Opus at every rate (0.9953 against 0.9862 at Opus 64). MAL4 at 64 kbps scores like MAL3 at about 80, so the same quality for roughly 20% fewer bits. The NMR meter scores MAL4 much worse (about -5 to -9 at 64-96 kbps). That is expected: rebuilt treble is not the original waveform, and NMR counts any difference as noise. **Caveat:** NSIM only compares loudness in 32 bands over time. It cannot hear whether copied treble has the right timbre inside a band (replication can sound metallic), so listening tests decide.
 
 MAL3 notes:

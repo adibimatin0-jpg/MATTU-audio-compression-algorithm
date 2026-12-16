@@ -40,7 +40,6 @@ pub const NSHORT: usize = 8;
 /// Where the short windows start inside the 2048-sample frame.
 const SHORT_START: usize = M / 2 - MS / 2 + (M - NSHORT * MS) / 2; // 448
 /// Rounding offset of the quantizer (< 0.5 = small dead zone around zero).
-const RND: f64 = 0.38;
 const MAXB: usize = 128;
 
 /// Window types.
@@ -352,7 +351,7 @@ impl Model {
 // ---------------------------------------------------------------- quantizer
 
 /// Coarsest step 2^(sf/4) keeping the band's noise <= thr. None = zero band.
-fn quantize_band(c: &[f64], thr: f64, q: &mut [i32]) -> Option<i32> {
+fn quantize_band(c: &[f64], thr: f64, q: &mut [i32], rnd: f64) -> Option<i32> {
     let e: f64 = c.iter().map(|v| v * v).sum();
     if e <= thr {
         return None;
@@ -362,7 +361,7 @@ fn quantize_band(c: &[f64], thr: f64, q: &mut [i32]) -> Option<i32> {
         let step = 2f64.powf(sf as f64 / 4.0);
         let mut noise = 0.0;
         for (o, &v) in q.iter_mut().zip(c) {
-            let m = (v.abs() / step + RND).floor();
+            let m = (v.abs() / step + rnd).floor();
             let qi = if v < 0.0 { -m } else { m };
             *o = qi as i32;
             let d = v - qi * step;
@@ -468,8 +467,8 @@ impl Windows {
 /// Extra safety margin (as a factor on the allowed noise) by frequency:
 /// stricter in the bass, a little looser in the treble.
 fn tilt(hz: f64) -> f64 {
-    let low = 10.0;
-    let high = 0.0;
+    let low = tune().tilt_low;
+    let high = tune().tilt_high;
     let db = if hz < 500.0 {
         -low
     } else if hz < 3000.0 {
@@ -483,7 +482,7 @@ fn tilt(hz: f64) -> f64 {
 }
 
 fn forward_masking() -> f64 {
-    0.8
+    tune().fwd
 }
 
 fn temporal_slack() -> f64 {
@@ -609,7 +608,11 @@ fn prepare(original: &[u8]) -> Result<(Prepared, Psys), String> {
     let frames = w.samples.len() / ch;
     let win = Windows::new();
     let rate = w.sample_rate.max(8000);
-    let psys = Psys { long: Psy::new(M, rate), short: Psy::new(MS, rate) };
+    let mut psys = Psys { long: Psy::new(M, rate), short: Psy::new(MS, rate) };
+    for p in [&mut psys.long, &mut psys.short] {
+        p.tone_off = tune().tone_off;
+        p.noise_off = tune().noise_off;
+    }
     let nblocks = frames.div_ceil(M) + 1;
     let kinds = choose_windows(&w.samples, ch, frames, nblocks);
     let mut coefs = Vec::with_capacity(nblocks);
@@ -709,10 +712,31 @@ struct Tune {
     /// Rebuild a high band with noise when its flatness is closer to
     /// noise's than to its copy source's (0 = always copy).
     nmode: f64,
+    /// Quantizer rounding offset (0.5 = nearest; lower = more zeros).
+    rnd: f64,
+    /// Extra safety margin in dB below 500 Hz (fading out by 3 kHz), and
+    /// the change above 8 kHz (positive = more noise allowed).
+    tilt_low: f64,
+    tilt_high: f64,
+    /// Forward masking carried between short sub-windows.
+    fwd: f64,
+    /// M/S is chosen when its estimated cost is below ms_bias x L/R's.
+    ms_bias: f64,
+    /// Masking offsets of the psychoacoustic model in dB: tones mask
+    /// (tone_off + Bark) below their level, noise noise_off below.
+    tone_off: f64,
+    noise_off: f64,
 }
 
 fn tune() -> Tune {
-    let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 6000.0, inner_hz: INNER_HZ, copy: true, split: 0.0, nmode: 0.0 };
+    static T: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
+    *T.get_or_init(read_tune)
+}
+
+fn read_tune() -> Tune {
+    let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 6000.0, inner_hz: INNER_HZ, copy: true, split: 0.0, nmode: 0.0,
+        rnd: 0.38, tilt_low: 15.0, tilt_high: 3.0, fwd: 0.8, ms_bias: 1.0,
+        tone_off: 11.0, noise_off: 8.0 };
     if let Ok(v) = std::env::var("MAL_TUNE") {
         for kv in v.split(',') {
             let mut it = kv.splitn(2, '=');
@@ -727,6 +751,13 @@ fn tune() -> Tune {
                 "copy" => t.copy = x != 0.0,
                 "split" => t.split = x,
                 "nmode" => t.nmode = x,
+                "rnd" => t.rnd = x,
+                "tilt_low" => t.tilt_low = x,
+                "tilt_high" => t.tilt_high = x,
+                "fwd" => t.fwd = x,
+                "ms_bias" => t.ms_bias = x,
+                "tone_off" => t.tone_off = x,
+                "noise_off" => t.noise_off = x,
                 "inner_hz" => t.inner_hz = (x / 250.0).round().clamp(0.0, 255.0) * 250.0,
                 _ => {}
             }
@@ -821,7 +852,7 @@ fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: 
             let pe_lr = pe(e0, th[0], w) + pe(e1, th[1], w);
             let pe_ms = pe(em, tms, w) + pe(es, tms, w);
             let silent = e0 <= th[0] * tn.pns && e1 <= th[1] * tn.pns;
-            if if silent { es < 0.5 * em } else { pe_ms < pe_lr } {
+            if if silent { es < 0.5 * em } else { pe_ms < pe_lr * tn.ms_bias } {
                 blk.ms[bi] = true;
                 sig = vec![mm, sd];
                 th = vec![tms, tms];
@@ -829,7 +860,7 @@ fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: 
         }
         for s in 0..ch {
             let e = en(&sig[s]);
-            let res = if e <= th[s] * tn.pns { None } else { quantize_band(&sig[s], th[s], &mut blk.q[s][r.clone()]) };
+            let res = if e <= th[s] * tn.pns { None } else { quantize_band(&sig[s], th[s], &mut blk.q[s][r.clone()], tn.rnd) };
             match res {
                 Some(sf) => {
                     blk.zero[s][bi] = false;
