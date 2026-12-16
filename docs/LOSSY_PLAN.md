@@ -100,6 +100,8 @@ Limits to keep in mind: each phase adds format features, so each one is a new fo
 
 - **Phase 5, done (2026-12-16), format MAL5.** More contexts for magnitudes, scale factors and signs: 1.0% smaller on real music at identical sound, below the 3-6% expected. A bit-accounting tool (`examples/bits.rs`) shows the split: magnitudes 60%, signs 18%, scale factors 15%. The coder was already close to what these contexts can predict. Goal 1 is still open: MATTU 80 kbps scores 0.9943 against Opus 96's 0.9950 on unseen music.
 
+- **Real test music added (2026-12-16).** `tools/fetch_realset.py` builds `data/realset`: concert piano (MAESTRO) and a drum kit (Groove), all full-band recordings the tuning never saw. At Opus's file size MAL5 wins at 96 and 128 kbps but loses at 64 (0.9882 vs 0.9896) and 80 (0.9936 vs 0.9942). The loss is at 4-10 kHz on a quiet piano passage, below the replication split. This is the best evidence yet for the energy-exact bands idea from phase 1: send each band's energy exactly, so that quiet tonal partials are never zeroed. That is the next format change to try (MAL6). Goal 1 is further away on this set: MATTU 80 scores 0.9936 against Opus 96's 0.9959.
+
 ## The player
 
 Done in this step: `player/mattu-player.html` plays `.mal` as well as `.mau`. It picks the format by the file's magic bytes. Every later phase rebuilds the player (`sh player/build.sh`) so it always plays the newest format.

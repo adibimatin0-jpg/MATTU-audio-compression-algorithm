@@ -128,6 +128,17 @@ Results at the same file size as Opus, real music (three 20 s stretches of Loser
 
 On the two unseen Loser clips alone (the hard, real CD material) it is a tie with Opus, not a win: ahead at 64 kbps, level at 80, within ±0.0005 either way at 96-128. The two library tracks (22 kHz mono sources, easy) put it ahead on average. Tried in phases 3-4 and not kept: intensity stereo (it triggered in 13% of M/S bands, but almost only where the side channel was inaudible anyway, so there was no measurable gain); rate-distortion quantization, i.e. dropping ±1 values while a band's noise stays under its threshold (worse at every strength: it takes bits from where the rate control wants them); quantizer rounding 0.30-0.50 (0.38 stays); M/S bias; forward masking 0.6-0.9.
 
+**Real recordings, never used for tuning (`data/realset`, made by `tools/fetch_realset.py`).** Four 20 s clips of freely licensed, full-band 44.1 kHz recordings: two passages of Debussy's *Feux d'artifice* (one quiet, one loud) and a Chopin étude played on a concert grand (MAESTRO, CC BY-NC-SA 4.0), and a New Orleans funk drum kit take (Groove, CC BY 4.0). The script reads only these tracks out of the public dataset zips with HTTP range requests, and the audio stays out of the repository. MAL5 against Opus at the same file size, NSIM:
+
+| Opus target | Opus | **MAL5** | MATTU weakest region (4-10 kHz) vs Opus |
+|---|---|---|---|
+| 64 kbps | **0.9896** | 0.9882 | 0.966 vs 0.981 |
+| 80 kbps | **0.9942** | 0.9936 | 0.982 vs 0.990 |
+| 96 kbps | 0.9959 | **0.9962** | 0.990 vs 0.993 |
+| 128 kbps | 0.9975 | **0.9982** | 0.996 vs 0.995 |
+
+So on new material MATTU wins at 96-128 kbps and loses at 64-80. The loss sits almost entirely in one clip, the quiet Debussy passage (0.9821 against 0.9901 at 64 kbps), and in the 4-10 kHz region: MATTU is better than Opus in the bass and mids, worse just below the replication split. It is not the replicated treble: turning replication off, or moving the split to 10 kHz, changes nothing there. Moving the bass/treble margins (tilt 10/0 instead of 15/3) shifts the scores by at most 0.0005, so I did not retune on four clips. What is missing is likely Opus's energy-exact bands: quiet piano partials at 4-8 kHz get zeroed or noise-filled in MATTU, where Opus keeps each band's energy exact. Full pop/rock mixes with vocals are still missing from this set, because the free datasets that have them (MUSDB18, MedleyDB) are on Zenodo, which refuses downloads from this cloud machine.
+
 On the synthetic clips MAL4 beats Opus at every rate (0.9953 against 0.9862 at Opus 64). MAL4 at 64 kbps scores like MAL3 at about 80, so the same quality for roughly 20% fewer bits. The NMR meter scores MAL4 much worse (about -5 to -9 at 64-96 kbps). That is expected: rebuilt treble is not the original waveform, and NMR counts any difference as noise. **Caveat:** NSIM only compares loudness in 32 bands over time. It cannot hear whether copied treble has the right timbre inside a band (replication can sound metallic), so listening tests decide.
 
 MAL3 notes:

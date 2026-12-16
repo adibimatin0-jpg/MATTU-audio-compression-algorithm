@@ -36,9 +36,15 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
   `Hungarian_Dance_number_5_-_Allegro_in_F_sharp_minor_(string_orchestra).ogg`), converted with ffmpeg to 44.1 kHz 16-bit.
   They are 22 kHz mono originals, so they are much easier than Loser. Loser is the number that counts.
 
+- `data/realset`: four 20 s clips of freely licensed real recordings (MAESTRO concert piano, Groove drums), never used for tuning.
+  Rebuild with `python3 tools/fetch_realset.py` (reads only the needed tracks from the public zips on storage.googleapis.com).
+  MAL5 vs Opus at the same size, NSIM: 64 kbps 0.9882 vs 0.9896, 80: 0.9936 vs 0.9942, 96: 0.9962 vs 0.9959, 128: 0.9982 vs 0.9975.
+  The weak spot is 4-10 kHz on quiet piano (not the replication). Zenodo (MUSDB18, MedleyDB) refuses downloads from the cloud machine,
+  so pop/rock mixes with vocals still have to come from the user's own files.
+
 ## Next ideas, in order
 
-1. **More real test music** (other genres: acoustic, classical, electronic with exact loops). Loser alone can over-fit the tuning, and quieter music has more structure left to find.
+1. **More real test music**: piano and drums added (`data/realset`); still missing pop/rock mixes with vocals and electronic music. Loser alone can over-fit the tuning, and quieter music has more structure left to find.
 2. **Seek points** for the player: reset the models every N frames (costs size; measure it) so playback can start in the middle of a long file without decoding from the start.
 3. Encoder speed: skip predictors that cannot win.
 4. Repetition prediction, only for music with exact loops (`tools/repetition_probe.py` first).
