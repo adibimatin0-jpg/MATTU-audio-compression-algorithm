@@ -94,6 +94,8 @@ Limits to keep in mind: each phase adds format features, so each one is a new fo
 - **Phase 1, done (2026-12-16), format MAL3.** Noise filling for empty bands from 6 kHz up, and noise-only bands above the lowpass up to 20 kHz. On real music it saves 6-11% for the same NSIM, less than the 10-15% expected. Noise inside coded bands and PNS were tried and made things worse. By NSIM, MAL3 is still about one bitrate step behind Opus on real music (96 ≈ Opus 80); by NMR it is ahead. Goal 1 is not reached yet.
 - The measurements point to what's left: above 4 kHz, MATTU's band levels wobble twice as much as Opus's over time. That favours energy-exact bands (Opus's approach: send each band's energy, then its shape) together with phase 2.
 
+- **Phase 2, done (2026-12-16), format MAL4.** High-band replication above a split that depends on the bitrate (7.5 kHz at 64 kbps up to 15 kHz at 192). By NSIM on real music at Opus's file size it ties Opus at 64 and 128 kbps and is slightly behind at 80 and 96. It beats Opus on every synthetic clip. It saves about 20% against MAL3 for the same score, within the 15-20% expected. Goal 1 (80 kbps as good as Opus 96) is still not reached: MAL4 80 scores 0.9925 against Opus 96's 0.9957. Not confirmed by ear yet.
+
 ## The player
 
 Done in this step: `player/mattu-player.html` plays `.mal` as well as `.mau`. It picks the format by the file's magic bytes. Every later phase rebuilds the player (`sh player/build.sh`) so it always plays the newest format.

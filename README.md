@@ -77,8 +77,9 @@ How it works (`src/lossy/`):
 3. **Stereo** per band: L/R or M/S, whichever needs fewer bits.
 4. **Quantization** per band with the coarsest step whose noise stays under the allowed noise.
 5. **Noise filling** (format version 3, "MAL3"): a band from 6 kHz up that quantizes to zero sends its loudness (2-3 bits), and the decoder fills it with noise at that loudness instead of leaving a hole. Bands above the lowpass, up to 20 kHz, are sent the same way, so the treble keeps its sizzle. M/S is chosen for such bands when the channels are alike, so the noise keeps the stereo image. The noise is a fixed pseudo-random sequence: a file always decodes to the same samples. MAL2 files still decode.
-6. **Context-mixing coder** for window types, flags, scale factors and values (MP3 uses fixed Huffman tables).
-7. **Rate control**: the encoder searches the overall noise level that hits the requested bitrate.
+6. **High-band replication** (version 4, "MAL4"): above a split frequency (7.5 kHz at 64 kbps, 9 at 80, 10 at 96, 11.5 at 128, 15 at 192; stored in the header) nothing is coded but each band's loudness per channel. The decoder rebuilds those bands by copying its own decoded spectrum from just below the split (patches a quarter of the split wide) and scaling each band to the sent loudness, as HE-AAC's spectral band replication does. The copy keeps the timing of drum hits and the spacing of harmonics, which noise cannot. The bits saved go to the bass and mids. A per-band "noise instead of copy" flag exists in the format, but the encoder never uses it, because it measured worse.
+7. **Context-mixing coder** for window types, flags, scale factors and values (MP3 uses fixed Huffman tables).
+8. **Rate control**: the encoder searches the overall noise level that hits the requested bitrate.
 
 ### How quality is measured
 
@@ -107,14 +108,18 @@ The NMR meter counts every sample-level difference as noise, so it punishes nois
 - `tools/eval_set.py data/testset --match`: both meters on every clip; `--match` gives MATTU, per clip, the bitrate Opus really used (Opus overshoots its target by up to 50% on hard clips), so they are compared at the same file size. Real music and synthetic clips are summarized separately: the synthetic ones are sparse and easy for an adaptive coder, so they must not decide.
 - `tools/abx_kit.py`: a blind A/B listening kit (original, A, B, answer file) from any two decoded files.
 
-Results at the same file size as Opus, real music (three 20 s stretches of Loser, 20 s of Brahms). NSIM higher is better, NMR lower is better:
+Results at the same file size as Opus, real music (three 20 s stretches of Loser, 20 s of Brahms), NSIM (higher is better):
 
-| Opus target | Opus NSIM / NMR | MAL2 NSIM / NMR | **MAL3 NSIM / NMR** |
-|---|---|---|---|
-| 64 kbps | 0.9899 / -9.30 | 0.9804 / -10.07 | **0.9847 / -9.23** |
-| 80 kbps | 0.9938 / -10.89 | 0.9888 / -11.71 | **0.9903 / -11.04** |
-| 96 kbps | 0.9957 / -12.64 | 0.9929 / -13.67 | **0.9936 / -13.14** |
-| 128 kbps | 0.9976 / -15.58 | 0.9967 / -17.29 | **0.9969 / -16.91** |
+| Opus target | Opus | MAL2 | MAL3 | **MAL4** |
+|---|---|---|---|---|
+| 64 kbps | 0.9899 | 0.9804 | 0.9847 | **0.9898** (tie) |
+| 80 kbps | 0.9938 | 0.9888 | 0.9903 | **0.9925** |
+| 96 kbps | 0.9957 | 0.9929 | 0.9936 | **0.9952** |
+| 128 kbps | 0.9976 | 0.9967 | 0.9969 | **0.9976** (tie) |
+
+On the synthetic clips MAL4 beats Opus at every rate (0.9953 against 0.9862 at Opus 64). MAL4 at 64 kbps scores like MAL3 at about 80, so the same quality for roughly 20% fewer bits. The NMR meter scores MAL4 much worse (about -5 to -9 at 64-96 kbps). That is expected: rebuilt treble is not the original waveform, and NMR counts any difference as noise. **Caveat:** NSIM only compares loudness in 32 bands over time. It cannot hear whether copied treble has the right timbre inside a band (replication can sound metallic), so listening tests decide.
+
+MAL3 notes:
 
 Noise filling gives MAL3 MAL2's quality for about 11% fewer bits at 64 kbps and 6-7% at 80-96 (by NSIM). The two meters disagree about Opus: by NMR MATTU is ahead, by NSIM Opus is ahead, by roughly one bitrate step (MAL3 at 96 is about Opus at 80). On the synthetic clips MATTU leads by both meters. Tried in phase 1 and not kept: noise inside coded bands (worse by NSIM at every level and start frequency tried), noise in bands below 6 kHz (hurts the bass and mids: narrow tonal bands do not sound like noise), and replacing noise-like bands with noise outright (PNS: worse).
 

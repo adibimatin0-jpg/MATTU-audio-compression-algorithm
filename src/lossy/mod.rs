@@ -1,5 +1,6 @@
-//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 3
-//! (MAL3: adds noise filling to MAL2; version 2 files still decode).
+//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 4
+//! (MAL3 added noise filling to MAL2, MAL4 high-band replication; version
+//! 2 and 3 files still decode).
 //!
 //! Per block of M = 1024 new samples:
 //! 1. Window choice: one long 2048-sample MDCT, or (when a sudden sound is
@@ -13,7 +14,9 @@
 //!    stays under the allowed noise; bands under the threshold become zero.
 //! 5. Noise filling (version 3): a zero band from 6 kHz up, or above the
 //!    lowpass, sends its level, and the decoder fills it with noise.
-//! 6. Window type, flags, scale factors and quantized values are coded with
+//! 6. High-band replication (version 4): above a split frequency only band
+//!    levels are sent; the decoder copies its spectrum from below the split.
+//! 7. Window type, flags, scale factors and quantized values are coded with
 //!    a context-mixing model and the binary arithmetic coder of `cm.rs`.
 //!
 //! The bitstream is integer-only; only the reconstruction uses floating point.
@@ -27,9 +30,9 @@ use mdct::Mdct;
 use psy::Psy;
 
 pub const MAGIC: &[u8; 4] = b"MAL2";
-/// Format version written by the encoder. 3 adds noise filling; the
-/// decoder still reads version 2 files.
-pub const VERSION: u8 = 3;
+/// Format version written by the encoder. 3 adds noise filling, 4 adds
+/// high-band replication; the decoder still reads versions 2 and 3.
+pub const VERSION: u8 = 4;
 pub const M: usize = 1024;
 /// Short transform size and count per block.
 pub const MS: usize = 128;
@@ -59,6 +62,8 @@ struct Block {
     nfl: Vec<Vec<i32>>,
     /// Noise for zero values inside coded bands: RMS = inner/16 of the step.
     inner: Vec<u32>,
+    /// Band above the split rebuilt with noise instead of a copy.
+    noisy: Vec<Vec<bool>>,
 }
 
 impl Block {
@@ -71,6 +76,7 @@ impl Block {
             fill: vec![vec![false; nb]; ch],
             nfl: vec![vec![0; nb]; ch],
             inner: vec![0; ch],
+            noisy: vec![vec![false; nb]; ch],
         }
     }
 }
@@ -104,6 +110,9 @@ struct Model {
     nflc: Vec<Ctr>,
     innerc: Vec<Ctr>,
     prev_nfl: Vec<i32>,
+    /// First bin rebuilt from lower bins (0 = none; version 4).
+    split: usize,
+    noisyc: Vec<Ctr>,
 }
 
 #[inline]
@@ -150,6 +159,8 @@ impl Model {
             nflc: vec![Ctr::default(); 2 * 8 * 24 * 2],
             innerc: vec![Ctr::default(); 2 * 8 * 8],
             prev_nfl: vec![20; ch],
+            split: 0,
+            noisyc: vec![Ctr::default(); 2 * MAXB * 2],
         }
     }
 
@@ -264,6 +275,10 @@ impl Model {
                             b.nfl[s][bi] = l;
                             last_nfl[s] = l;
                             first_nfl[s].get_or_insert(l);
+                            if self.split > 0 && band.start >= self.split {
+                                let nctx = (slot * MAXB + bi) * 2 + self.prev.noisy[s][bi] as usize;
+                                b.noisy[s][bi] = Self::direct(c, &mut self.noisyc[nctx], b.noisy[s][bi] as u32) == 1;
+                            }
                         }
                     } else {
                         b.fill[s][bi] = false;
@@ -549,6 +564,22 @@ pub fn lowpass_for(kbps: f64) -> f64 {
     }
 }
 
+/// Split frequency for a target bitrate (version 4): bands above it are
+/// rebuilt from lower ones, not coded. Tuned with tools/eval_set.py --match.
+pub fn split_for(kbps: f64) -> f64 {
+    let pts = [(64.0, 7500.0), (80.0, 9000.0), (96.0, 10000.0), (128.0, 11500.0), (192.0, 15000.0), (256.0, 17000.0)];
+    let hz = if kbps <= pts[0].0 {
+        pts[0].1
+    } else if kbps >= pts[pts.len() - 1].0 {
+        pts[pts.len() - 1].1
+    } else {
+        let i = pts.windows(2).position(|w| kbps <= w[1].0).unwrap();
+        let ((k0, h0), (k1, h1)) = (pts[i], pts[i + 1]);
+        h0 + (h1 - h0) * (kbps - k0) / (k1 - k0)
+    };
+    (hz / 250.0).round() * 250.0
+}
+
 fn pe(e: f64, t: f64, w: f64) -> f64 {
     0.5 * w * (1.0 + e / t).log2()
 }
@@ -670,10 +701,18 @@ struct Tune {
     nf_hz: f64,
     /// Noise inside coded bands from this frequency up (multiple of 250).
     inner_hz: f64,
+    /// Rebuild bands above the cutoff from lower bins (version 4) instead
+    /// of filling them with noise.
+    copy: bool,
+    /// Override of the coding cutoff (= split) in Hz; 0 = by bitrate.
+    split: f64,
+    /// Rebuild a high band with noise when its flatness is closer to
+    /// noise's than to its copy source's (0 = always copy).
+    nmode: f64,
 }
 
 fn tune() -> Tune {
-    let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 6000.0, inner_hz: INNER_HZ };
+    let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 6000.0, inner_hz: INNER_HZ, copy: true, split: 0.0, nmode: 0.0 };
     if let Ok(v) = std::env::var("MAL_TUNE") {
         for kv in v.split(',') {
             let mut it = kv.splitn(2, '=');
@@ -685,12 +724,29 @@ fn tune() -> Tune {
                 "pns" => t.pns = x,
                 "air" => t.air = x != 0.0,
                 "nf_hz" => t.nf_hz = x,
+                "copy" => t.copy = x != 0.0,
+                "split" => t.split = x,
+                "nmode" => t.nmode = x,
                 "inner_hz" => t.inner_hz = (x / 250.0).round().clamp(0.0, 255.0) * 250.0,
                 _ => {}
             }
         }
     }
     t
+}
+
+/// Spectral flatness of Gaussian noise in dB (E[ln x^2] - ln E[x^2]).
+const NOISE_FLATNESS_DB: f64 = -5.5;
+
+/// Spectral flatness in dB: about -5.5 for noise, very negative for tones.
+fn flatness_db(v: &[f64]) -> f64 {
+    let mean = v.iter().map(|x| x * x).sum::<f64>() / v.len().max(1) as f64;
+    if mean <= 0.0 {
+        return NOISE_FLATNESS_DB;
+    }
+    let eps = mean * 1e-6;
+    let lg = v.iter().map(|x| (x * x + eps).ln()).sum::<f64>() / v.len() as f64;
+    10.0 / std::f64::consts::LN_10 * (lg - mean.ln())
 }
 
 /// Noise level index for a band of `w` values with energy `e`.
@@ -721,8 +777,9 @@ fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: 
         }
         let mut sig: Vec<Vec<f64>> = (0..ch).map(|s| x[s][r.clone()].to_vec()).collect();
         if band.start >= cutoff {
-            // not coded: noise at the band's energy (air), or nothing
-            if ch == 2 {
+            // not coded: rebuilt at the band's energy (copied from below in
+            // version 4, else noise), or nothing. Copies are made in L/R.
+            if ch == 2 && !tn.copy {
                 let mm: Vec<f64> = sig[0].iter().zip(&sig[1]).map(|(a, b)| (a + b) / 2.0).collect();
                 let sd: Vec<f64> = sig[0].iter().zip(&sig[1]).map(|(a, b)| (a - b) / 2.0).collect();
                 // keep the channels' correlation: M/S when they are alike
@@ -738,6 +795,19 @@ fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: 
                 if tn.air && band.start < top && e > band.ath * 0.25 {
                     blk.fill[s][bi] = true;
                     blk.nfl[s][bi] = nf_level(e, w);
+                    blk.noisy[s][bi] = false;
+                    if tn.copy && tn.nmode > 0.0 {
+                        // the decoder copies its own decoded spectrum; the
+                        // original's is a close enough stand-in here
+                        blk.noisy[s][bi] = match copy_source(band.start, band.end, cutoff) {
+                            None => true,
+                            Some(a) => {
+                                let ft = flatness_db(&sig[s]);
+                                let fs = flatness_db(&x[s][a..a + (band.end - band.start)]);
+                                (ft - NOISE_FLATNESS_DB).abs() * tn.nmode < (ft - fs).abs()
+                            }
+                        };
+                    }
                 }
             }
             continue;
@@ -835,8 +905,18 @@ fn encode_prepared(p: &Prepared, psys: &Psys, o: &Options) -> Vec<u8> {
     let scale = 10f64.powf(o.noise_db / 10.0);
     let tn = tune();
     out.push((tn.inner_hz / 250.0) as u8);
+    let cutoff_hz = if tn.split > 0.0 { tn.split } else { o.lowpass_hz };
+    let cutoff_hz = (cutoff_hz / 250.0).round().clamp(1.0, 255.0) * 250.0;
+    out.push(if tn.copy { (cutoff_hz / 250.0) as u8 } else { 0 });
     let mut enc = Encoder::new();
     let mut models = Models::new(ch, psys);
+    // same bin arithmetic as the decoder (rates under 8 kHz count as 8 kHz)
+    let rate = p.rate.max(8000);
+    if tn.copy {
+        let bin = |m: usize| (cutoff_hz / (rate as f64 / 2.0) * m as f64) as usize;
+        models.long.split = bin(M);
+        models.short.split = bin(MS);
+    }
     let mut lblk = Block::new(ch, psys.long.bands.len(), M);
     let mut sblk = Block::new(ch, psys.short.bands.len(), MS);
     let nbs = psys.short.bands.len();
@@ -846,13 +926,13 @@ fn encode_prepared(p: &Prepared, psys: &Psys, o: &Options) -> Vec<u8> {
             for j in 0..NSHORT {
                 let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][j * MS..(j + 1) * MS]).collect();
                 let t: Vec<&[f64]> = (0..ch).map(|s| &bt[s][j * nbs..(j + 1) * nbs]).collect();
-                quantize_into(&mut sblk, &psys.short, &x, &t, scale, o.lowpass_hz, p.rate, &tn);
+                quantize_into(&mut sblk, &psys.short, &x, &t, scale, cutoff_hz, rate, &tn);
                 models.short.code_block(&mut enc, &mut sblk, &psys.short);
             }
         } else {
             let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][..]).collect();
             let t: Vec<&[f64]> = (0..ch).map(|s| &bt[s][..]).collect();
-            quantize_into(&mut lblk, &psys.long, &x, &t, scale, o.lowpass_hz, p.rate, &tn);
+            quantize_into(&mut lblk, &psys.long, &x, &t, scale, cutoff_hz, rate, &tn);
             models.long.code_block(&mut enc, &mut lblk, &psys.long);
         }
     }
@@ -872,7 +952,7 @@ pub fn compress_kbps(original: &[u8], kbps: f64) -> Result<(Vec<u8>, f64), Strin
     let (p, psys) = prepare(original)?;
     let secs = p.frames as f64 / p.rate.max(1) as f64;
     let target = kbps * 1000.0 * secs / 8.0;
-    let lowpass_hz = lowpass_for(kbps);
+    let lowpass_hz = if tune().copy { split_for(kbps) } else { lowpass_for(kbps) };
     let (mut lo, mut hi) = (-30.0f64, 40.0f64);
     let mut best: Option<(Vec<u8>, f64)> = None;
     for _ in 0..12 {
@@ -917,13 +997,24 @@ impl Noise {
     }
 }
 
-fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], noise: &mut Noise, inner_bin: usize) {
+/// Source bins for rebuilding band [a, b) above the split bin: the decoded
+/// spectrum shifted down by whole patches of D = split/4 bins (at least a
+/// band), so the source lies just below the split, as in HE-AAC's spectral
+/// band replication. Patches of split/2 and split/3 measured slightly worse.
+fn copy_source(a: usize, b: usize, split: usize) -> Option<usize> {
+    let d = (split / 4).max(b - a).max(1);
+    let lag = (b.saturating_sub(split)).div_ceil(d).max(1) * d;
+    a.checked_sub(lag)
+}
+
+fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], noise: &mut Noise, inner_bin: usize, split: usize) {
     let ch = x.len();
     for s in 0..ch {
         let inner = blk.inner[s] as f64 / 16.0;
         for (bi, band) in psy.bands.iter().enumerate() {
             if blk.zero[s][bi] {
-                let lvl = if blk.fill[s][bi] { 2f64.powf(blk.nfl[s][bi] as f64 / 4.0) } else { 0.0 };
+                let copy = split > 0 && band.start >= split;
+                let lvl = if blk.fill[s][bi] && !copy { 2f64.powf(blk.nfl[s][bi] as f64 / 4.0) } else { 0.0 };
                 for k in band.start..band.end {
                     x[s][k] = if lvl > 0.0 { lvl * noise.next() } else { 0.0 };
                 }
@@ -944,6 +1035,34 @@ fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], noise: &mut Noise, inn
                     let (mm, ss) = (x[0][k], x[1][k]);
                     x[0][k] = mm + ss;
                     x[1][k] = mm - ss;
+                }
+            }
+        }
+    }
+    if split == 0 {
+        return;
+    }
+    // high bands: copy the decoded (L/R) spectrum from below the split,
+    // scaled to the band's sent energy; noise when there is nothing to copy
+    for s in 0..ch {
+        for (bi, band) in psy.bands.iter().enumerate() {
+            if band.start < split || !blk.zero[s][bi] || !blk.fill[s][bi] {
+                continue;
+            }
+            let src = if blk.noisy[s][bi] { None } else { copy_source(band.start, band.end, split) };
+            let w = band.end - band.start;
+            let target = w as f64 * 2f64.powf(blk.nfl[s][bi] as f64 / 2.0);
+            let es = src.map_or(0.0, |a| x[s][a..a + w].iter().map(|v| v * v).sum::<f64>());
+            if es > target * 1e-6 {
+                let g = (target / es).sqrt();
+                let a = src.unwrap();
+                for i in 0..w {
+                    x[s][band.start + i] = x[s][a + i] * g;
+                }
+            } else {
+                let g = (target / w as f64).sqrt();
+                for k in band.start..band.end {
+                    x[s][k] = g * noise.next();
                 }
             }
         }
@@ -982,6 +1101,9 @@ pub struct LossyStream<'a> {
     head: usize,
     inner_long: usize,
     inner_short: usize,
+    /// First bin rebuilt from lower bins (0 = none), long and short blocks.
+    split_long: usize,
+    split_short: usize,
 }
 
 impl<'a> LossyStream<'a> {
@@ -1004,15 +1126,16 @@ impl<'a> LossyStream<'a> {
         let mut models = Models::new(ch, &psys);
         models.long.nf = version >= 3;
         models.short.nf = version >= 3;
-        let (head, inner_hz) = if version >= 3 {
-            if data.len() < 22 {
-                return Err("corrupt header".into());
-            }
-            (22, data[21] as f64 * 250.0)
-        } else {
-            (21, 0.0)
+        let (head, inner_hz, split_hz) = match version {
+            2 => (21, 0.0, 0.0),
+            3 if data.len() >= 22 => (22, data[21] as f64 * 250.0, 0.0),
+            _ if data.len() >= 23 => (23, data[21] as f64 * 250.0, data[22] as f64 * 250.0),
+            _ => return Err("corrupt header".into()),
         };
+        let split_bin = |m: usize| (split_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
         let inner_bin = |m: usize| (inner_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
+        models.long.split = split_bin(M);
+        models.short.split = split_bin(MS);
         let lblk = Block::new(ch, psys.long.bands.len(), M);
         let sblk = Block::new(ch, psys.short.bands.len(), MS);
         Ok(LossyStream {
@@ -1034,6 +1157,8 @@ impl<'a> LossyStream<'a> {
             noise: Noise(0x9E37_79B9),
             inner_long: inner_bin(M),
             inner_short: inner_bin(MS),
+            split_long: split_bin(M),
+            split_short: split_bin(MS),
         })
     }
 
@@ -1054,14 +1179,14 @@ impl<'a> LossyStream<'a> {
         if kind == SHORT {
             for j in 0..NSHORT {
                 self.models.short.code_block(&mut self.dec, &mut self.sblk, &self.psys.short);
-                dequantize(&self.sblk, &self.psys.short, &mut self.xs, &mut self.noise, self.inner_short);
+                dequantize(&self.sblk, &self.psys.short, &mut self.xs, &mut self.noise, self.inner_short, self.split_short);
                 for s in 0..ch {
                     self.x[s][j * MS..(j + 1) * MS].copy_from_slice(&self.xs[s]);
                 }
             }
         } else {
             self.models.long.code_block(&mut self.dec, &mut self.lblk, &self.psys.long);
-            dequantize(&self.lblk, &self.psys.long, &mut self.x, &mut self.noise, self.inner_long);
+            dequantize(&self.lblk, &self.psys.long, &mut self.x, &mut self.noise, self.inner_long, self.split_long);
         }
         if self.dec.overrun > 4 {
             return Err("file is truncated".into());
@@ -1181,6 +1306,7 @@ mod tests {
         let f = wav16(2, &s);
         let c = compress(&f, &Options { noise_db: 15.0, lowpass_hz: 12000.0 }).unwrap();
         assert_eq!(c[4], VERSION);
+        assert_eq!(c[22], (12000 / 250) as u8, "split frequency in the header");
         let d = decompress(&c).unwrap();
         let got: Vec<f64> = d[44..].chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
         let orig: Vec<f64> = s.iter().map(|&v| v as f64).collect();
