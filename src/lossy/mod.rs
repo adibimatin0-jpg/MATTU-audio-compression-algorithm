@@ -1,7 +1,8 @@
-//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 6
+//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 7
 //! (MAL3 added noise filling to MAL2, MAL4 high-band replication, MAL5
-//! coder contexts, version 6 the speech mode's fill-level predictor;
-//! files of versions 2 to 5 still decode).
+//! coder contexts, version 6 the speech mode's fill-level predictor, 7 the
+//! hiss-aware treble rebuild;
+//! files of versions 2 to 6 still decode).
 //!
 //! Per block of M = 1024 new samples:
 //! 1. Window choice: one long 2048-sample MDCT, or (when a sudden sound is
@@ -38,8 +39,9 @@ pub const MAGIC: &[u8; 4] = b"MAL2";
 /// Format version written by the encoder. 3 adds noise filling, 4
 /// high-band replication, 5 a stronger coder model (more contexts for
 /// magnitudes, scale factors and signs), 6 a better fill-level predictor
-/// (speech mode); the decoder reads 2 to 6.
-pub const VERSION: u8 = 6;
+/// (speech mode), 7 two header bytes that steer the treble rebuild (copy
+/// limit, hiss detection); the decoder reads 2 to 7.
+pub const VERSION: u8 = 7;
 pub const M: usize = 1024;
 /// Short transform size and count per block.
 pub const MS: usize = 128;
@@ -646,6 +648,7 @@ fn choose_windows(samples: &[i32], ch: usize, frames: usize, nblocks: usize, att
 
 // ---------------------------------------------------------------- encoder
 
+#[derive(Clone, Copy)]
 pub struct Options {
     /// Allowed noise scale in dB (higher = more noise, smaller file).
     pub noise_db: f64,
@@ -657,12 +660,27 @@ pub struct Options {
     /// Energy jump that switches to short blocks (6 = default; higher means
     /// fewer short blocks, which cost a lot of side information).
     pub attack: f64,
+    /// Version 7 treble rebuild: copy from below the split only up to this
+    /// frequency, noise above (0 = copy everywhere).
+    pub copy_top_hz: f64,
+    /// Version 7 hiss detection: a block whose sent treble is this many dB
+    /// (per bin) above the decoded spectrum just below the split is a hiss
+    /// ("f", "s", "sh", "ch"), and its treble is rebuilt as noise. NaN = off.
+    pub hiss_db: f64,
 }
 
 impl Options {
     /// Default settings for a noise scale and lowpass.
     pub fn new(noise_db: f64, lowpass_hz: f64) -> Self {
-        Options { noise_db, lowpass_hz, nfl_step: 1.0, attack: 6.0 }
+        Options { noise_db, lowpass_hz, nfl_step: 1.0, attack: 6.0, copy_top_hz: 0.0, hiss_db: f64::NAN }
+    }
+
+    /// Settings for a target bitrate (speech mode below 64 kbps).
+    pub fn for_kbps(noise_db: f64, kbps: f64) -> Self {
+        let lowpass_hz = if tune().copy { split_for(kbps) } else { lowpass_for(kbps) };
+        let (nfl_step, attack) = low_rate_for(kbps);
+        let (copy_top_hz, hiss_db) = if kbps < 56.0 { (2.0 * lowpass_hz, -6.0) } else { (0.0, f64::NAN) };
+        Options { noise_db, lowpass_hz, nfl_step, attack, copy_top_hz, hiss_db }
     }
 }
 
@@ -870,6 +888,10 @@ struct Tune {
     nfl_hold: f64,
     /// Energy jump that switches to short blocks.
     attack: f64,
+    /// Overrides of Options::copy_top_hz (>= 0) and hiss_db (finite;
+    /// 999 = off).
+    copy_top: f64,
+    hiss: f64,
 }
 
 fn tune() -> Tune {
@@ -880,7 +902,7 @@ fn tune() -> Tune {
 fn read_tune() -> Tune {
     let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 6000.0, inner_hz: INNER_HZ, copy: true, split: 0.0, nmode: 0.0,
         rnd: 0.38, tilt_low: 15.0, tilt_high: 3.0, fwd: 0.8, ms_bias: 1.0,
-        tone_off: 11.0, noise_off: 8.0, top: 0.0, nfl_step: 0.0, nfl_hold: 0.0, attack: 0.0 };
+        tone_off: 11.0, noise_off: 8.0, top: 0.0, nfl_step: 0.0, nfl_hold: 0.0, attack: 0.0, copy_top: -1.0, hiss: f64::NAN };
     if let Ok(v) = std::env::var("MAL_TUNE") {
         for kv in v.split(',') {
             let mut it = kv.splitn(2, '=');
@@ -906,6 +928,8 @@ fn read_tune() -> Tune {
                 "nfl_step" => t.nfl_step = x,
                 "nfl_hold" => t.nfl_hold = x,
                 "attack" => t.attack = x,
+                "copy_top" => t.copy_top = x,
+                "hiss" => t.hiss = x,
                 "inner_hz" => t.inner_hz = (x / 250.0).round().clamp(0.0, 255.0) * 250.0,
                 _ => {}
             }
@@ -1143,6 +1167,10 @@ fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) ->
     let cutoff_hz = if tn.split > 0.0 { tn.split } else { o.lowpass_hz };
     let cutoff_hz = (cutoff_hz / 250.0).round().clamp(1.0, 255.0) * 250.0;
     out.push(if tn.copy { (cutoff_hz / 250.0) as u8 } else { 0 });
+    let copy_top = if tn.copy_top >= 0.0 { tn.copy_top } else { o.copy_top_hz };
+    out.push((copy_top / 250.0).round().clamp(0.0, 255.0) as u8);
+    let hiss = if tn.hiss.is_finite() { tn.hiss } else { o.hiss_db };
+    out.push(if hiss.is_finite() && hiss < 120.0 { (hiss.round() + 128.0).clamp(1.0, 255.0) as u8 } else { 0 });
     let mut models = Models::new(ch, psys);
     // same bin arithmetic as the decoder (rates under 8 kHz count as 8 kHz)
     let rate = p.rate.max(8000);
@@ -1185,16 +1213,15 @@ pub fn compress(original: &[u8], o: &Options) -> Result<Vec<u8>, String> {
 /// Encode at (close to, not above) a target average bitrate in kbps, by
 /// searching the noise scale. Returns the file and the noise scale used.
 pub fn compress_kbps(original: &[u8], kbps: f64) -> Result<(Vec<u8>, f64), String> {
-    let (nfl_step, attack) = low_rate_for(kbps);
-    let (p, psys) = prepare(original, attack)?;
+    let base = Options::for_kbps(0.0, kbps);
+    let (p, psys) = prepare(original, base.attack)?;
     let secs = p.frames as f64 / p.rate.max(1) as f64;
     let target = kbps * 1000.0 * secs / 8.0;
-    let lowpass_hz = if tune().copy { split_for(kbps) } else { lowpass_for(kbps) };
     let (mut lo, mut hi) = (-30.0f64, 40.0f64);
     let mut best: Option<(Vec<u8>, f64)> = None;
     for _ in 0..12 {
         let mid = (lo + hi) / 2.0;
-        let f = encode_prepared(&p, &psys, &Options { noise_db: mid, lowpass_hz, nfl_step, attack });
+        let f = encode_prepared(&p, &psys, &Options { noise_db: mid, ..base });
         if (f.len() as f64) <= target {
             hi = mid;
             best = Some((f, mid));
@@ -1244,7 +1271,19 @@ fn copy_source(a: usize, b: usize, split: usize) -> Option<usize> {
     a.checked_sub(lag)
 }
 
-fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], noise: &mut Noise, inner_bin: usize, split: usize) {
+/// How the decoder rebuilds bands above the split (versions 4 and 7).
+#[derive(Clone, Copy)]
+struct Rebuild {
+    /// First bin not coded (0 = no replication: noise filling only).
+    split: usize,
+    /// Copy only below this bin, noise above (0 = no limit).
+    copy_top: usize,
+    /// Hiss detection threshold in dB (None = off).
+    hiss_db: Option<f64>,
+}
+
+fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], noise: &mut Noise, inner_bin: usize, rb: Rebuild) {
+    let split = rb.split;
     let ch = x.len();
     for s in 0..ch {
         let inner = blk.inner[s] as f64 / 16.0;
@@ -1282,11 +1321,28 @@ fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], noise: &mut Noise, inn
     // high bands: copy the decoded (L/R) spectrum from below the split,
     // scaled to the band's sent energy; noise when there is nothing to copy
     for s in 0..ch {
+        // version 7: a block whose treble outweighs (per bin) the decoded
+        // octave below the split is a hiss; copies of the band below would
+        // make it buzz, so it gets noise
+        let hiss = rb.hiss_db.is_some_and(|db| {
+            let (mut eh, mut nh) = (0.0, 0usize);
+            for (bi, band) in psy.bands.iter().enumerate() {
+                if band.start >= split && blk.zero[s][bi] && blk.fill[s][bi] {
+                    let w = band.end - band.start;
+                    eh += w as f64 * 2f64.powf(blk.nfl[s][bi] as f64 / 2.0);
+                    nh += w;
+                }
+            }
+            let lo = &x[s][split / 2..split];
+            let el = lo.iter().map(|v| v * v).sum::<f64>() / lo.len().max(1) as f64;
+            nh > 0 && eh / nh as f64 > el * 10f64.powf(db / 10.0)
+        });
         for (bi, band) in psy.bands.iter().enumerate() {
             if band.start < split || !blk.zero[s][bi] || !blk.fill[s][bi] {
                 continue;
             }
-            let src = if blk.noisy[s][bi] { None } else { copy_source(band.start, band.end, split) };
+            let noisy = blk.noisy[s][bi] || hiss || (rb.copy_top > 0 && band.start >= rb.copy_top);
+            let src = if noisy { None } else { copy_source(band.start, band.end, split) };
             let w = band.end - band.start;
             let target = w as f64 * 2f64.powf(blk.nfl[s][bi] as f64 / 2.0);
             let es = src.map_or(0.0, |a| x[s][a..a + w].iter().map(|v| v * v).sum::<f64>());
@@ -1339,8 +1395,8 @@ pub struct LossyStream<'a> {
     inner_long: usize,
     inner_short: usize,
     /// First bin rebuilt from lower bins (0 = none), long and short blocks.
-    split_long: usize,
-    split_short: usize,
+    rb_long: Rebuild,
+    rb_short: Rebuild,
 }
 
 impl<'a> LossyStream<'a> {
@@ -1366,9 +1422,16 @@ impl<'a> LossyStream<'a> {
         let (head, inner_hz, split_hz) = match version {
             2 => (21, 0.0, 0.0),
             3 if data.len() >= 22 => (22, data[21] as f64 * 250.0, 0.0),
-            _ if data.len() >= 23 => (23, data[21] as f64 * 250.0, data[22] as f64 * 250.0),
+            4..=6 if data.len() >= 23 => (23, data[21] as f64 * 250.0, data[22] as f64 * 250.0),
+            _ if data.len() >= 25 => (25, data[21] as f64 * 250.0, data[22] as f64 * 250.0),
             _ => return Err("corrupt header".into()),
         };
+        let (copy_top_hz, hiss_db) = if version >= 7 {
+            (data[23] as f64 * 250.0, if data[24] == 0 { None } else { Some(data[24] as f64 - 128.0) })
+        } else {
+            (0.0, None)
+        };
+        let top_bin = |m: usize| (copy_top_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
         let split_bin = |m: usize| (split_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
         let inner_bin = |m: usize| (inner_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
         models.long.split = split_bin(M);
@@ -1398,8 +1461,8 @@ impl<'a> LossyStream<'a> {
             noise: Noise(0x9E37_79B9),
             inner_long: inner_bin(M),
             inner_short: inner_bin(MS),
-            split_long: split_bin(M),
-            split_short: split_bin(MS),
+            rb_long: Rebuild { split: split_bin(M), copy_top: top_bin(M), hiss_db },
+            rb_short: Rebuild { split: split_bin(MS), copy_top: top_bin(MS), hiss_db },
         })
     }
 
@@ -1420,14 +1483,14 @@ impl<'a> LossyStream<'a> {
         if kind == SHORT {
             for j in 0..NSHORT {
                 self.models.short.code_block(&mut self.dec, &mut self.sblk, &self.psys.short);
-                dequantize(&self.sblk, &self.psys.short, &mut self.xs, &mut self.noise, self.inner_short, self.split_short);
+                dequantize(&self.sblk, &self.psys.short, &mut self.xs, &mut self.noise, self.inner_short, self.rb_short);
                 for s in 0..ch {
                     self.x[s][j * MS..(j + 1) * MS].copy_from_slice(&self.xs[s]);
                 }
             }
         } else {
             self.models.long.code_block(&mut self.dec, &mut self.lblk, &self.psys.long);
-            dequantize(&self.lblk, &self.psys.long, &mut self.x, &mut self.noise, self.inner_long, self.split_long);
+            dequantize(&self.lblk, &self.psys.long, &mut self.x, &mut self.noise, self.inner_long, self.rb_long);
         }
         if self.dec.overrun > 4 {
             return Err("file is truncated".into());
@@ -1524,6 +1587,9 @@ mod tests {
             }
             (10.0 * (sig / err).log10(), c.len())
         };
+        // music rates leave the version 7 rebuild rules off
+        let (c, _) = compress_kbps(&f, 128.0).unwrap();
+        assert_eq!((c[23], c[24]), (0, 0));
         let (fine, fine_size) = snr(-40.0);
         let (normal, normal_size) = snr(0.0);
         eprintln!("fine: {fine:.1} dB {fine_size} B, normal: {normal:.1} dB {normal_size} B");
@@ -1553,11 +1619,13 @@ mod tests {
         let f = wav16(1, &s);
         // coarser fill levels and fewer short blocks cut the side information
         let fine = compress(&f, &Options::new(10.0, 2000.0)).unwrap().len();
-        let coarse = compress(&f, &Options { noise_db: 10.0, lowpass_hz: 2000.0, nfl_step: 4.0, attack: 20.0 }).unwrap().len();
+        let coarse = compress(&f, &Options { nfl_step: 4.0, attack: 20.0, ..Options::new(10.0, 2000.0) }).unwrap().len();
         eprintln!("side info: {fine} B -> {coarse} B");
         assert!(coarse < fine);
         let (c, _) = compress_kbps(&f, 16.0).unwrap();
         assert_eq!(c[4], VERSION);
+        // speech mode: copy limit and hiss detection on (header bytes 23-24)
+        assert!(c[23] > 0 && c[24] > 0, "copy_top {} hiss {}", c[23], c[24]);
         assert!(c.len() as f64 <= 16.0 * 1000.0 * 3.0 / 8.0);
         let d = decompress(&c).unwrap();
         assert_eq!(d.len(), f.len());

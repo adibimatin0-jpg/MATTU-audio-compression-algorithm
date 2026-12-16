@@ -104,6 +104,8 @@ Limits to keep in mind: each phase adds format features, so each one is a new fo
 
 - **Speech mode (2026-12-16), format version 6.** For podcasts below 64 kbps. Bit accounting at 16 kbps showed 42% of the file going to the treble envelope and 20% to scale factors. Fixes: a lower split, coarser fill levels, fewer short blocks, and a fill-level predictor built from the band below plus the last block's spectral shape. On podcast clips at Opus's file size: 16 kbps 0.8290 → 0.9326 (Opus 0.9356), 24 kbps 0.9262 → 0.9535 (Opus 0.9591), and a tie at 32 kbps. Music at 64 kbps and up is unchanged.
 
+- **Buzzy fricatives fixed (2026-12-16), format version 7.** First listening test of speech mode: "f" and "ch" sounded noisy and buzzy. The cause was narrow copy patches repeated many times, which puts a comb pattern into hiss. A new meter (`tools/fric_meter.py`, "comb") measures it and agrees with the ear. The decoder now rebuilds hiss blocks, and anything above twice the split, as noise, with no extra bits. The buzz is down to Opus's level; NSIM, which cannot hear this, drops by 0.003. Lesson: NSIM is blind to texture inside a band, so every treble-rebuild change needs this meter or a listening test.
+
 ## The player
 
 Done in this step: `player/mattu-player.html` plays `.mal` as well as `.mau`. It picks the format by the file's magic bytes. Every later phase rebuilds the player (`sh player/build.sh`) so it always plays the newest format.

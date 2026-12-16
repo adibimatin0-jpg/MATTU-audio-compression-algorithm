@@ -45,6 +45,8 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
 - `data/podset`: three 30 s podcast-style mono speech clips (EARS speech, -16 LUFS, one with a music bed). Rebuild with
   `python3 tools/fetch_podset.py` (needs ffmpeg). Speech mode below 64 kbps (format version 6; settings in `low_rate_for` and
   `split_for`): MATTU vs Opus NSIM 16: 0.9326 vs 0.9356, 24: 0.9535 vs 0.9591, 32: 0.9671 vs 0.9671, 48: 0.9817 vs 0.9768.
+  Version 7 (after a listening test: buzzy "f"/"ch"): hiss detection and a copy limit for the treble rebuild; buzz measured by
+  `tools/fric_meter.py` (comb at 24 kbps 0.40 -> 0.01, Opus 0.00). NSIM 16/24 kbps now 0.9296/0.9509.
   Next for speech: scale factors are now the biggest side cost (LPC envelope?), and a pitch predictor.
 
 ## Next ideas, in order
