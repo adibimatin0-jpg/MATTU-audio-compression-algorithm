@@ -1,8 +1,8 @@
-//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 7
+//! Lossy MATTU audio ("MATTU Audio Lossy", `.mal`), format version 8
 //! (MAL3 added noise filling to MAL2, MAL4 high-band replication, MAL5
 //! coder contexts, version 6 the speech mode's fill-level predictor, 7 the
-//! hiss-aware treble rebuild;
-//! files of versions 2 to 6 still decode).
+//! hiss-aware treble rebuild, 8 two optional pitch tools; files of versions
+//! 2 to 7 still decode).
 //!
 //! Per block of M = 1024 new samples:
 //! 1. Window choice: one long 2048-sample MDCT, or (when a sudden sound is
@@ -28,11 +28,13 @@
 //! The bitstream is integer-only; only the reconstruction uses floating point.
 
 pub mod mdct;
+pub mod pitch;
 pub mod psy;
 
 use crate::cm::{Apm, Coder, Ctr, Decoder, Encoder, Mixer, Stretch};
 use crate::wav;
 use mdct::Mdct;
+use pitch::{Pf, PfModel, PostFilter};
 use psy::Psy;
 
 pub const MAGIC: &[u8; 4] = b"MAL2";
@@ -40,8 +42,9 @@ pub const MAGIC: &[u8; 4] = b"MAL2";
 /// high-band replication, 5 a stronger coder model (more contexts for
 /// magnitudes, scale factors and signs), 6 a better fill-level predictor
 /// (speech mode), 7 two header bytes that steer the treble rebuild (copy
-/// limit, hiss detection); the decoder reads 2 to 7.
-pub const VERSION: u8 = 7;
+/// limit, hiss detection), 8 the pitch pre/post-filter (`pitch.rs`); the
+/// decoder reads 2 to 8.
+pub const VERSION: u8 = 8;
 pub const M: usize = 1024;
 /// Short transform size and count per block.
 pub const MS: usize = 128;
@@ -667,12 +670,18 @@ pub struct Options {
     /// (per bin) above the decoded spectrum just below the split is a hiss
     /// ("f", "s", "sh", "ch"), and its treble is rebuilt as noise. NaN = off.
     pub hiss_db: f64,
+    /// Version 8 pitch tool: 0 = off, 1 = pitch pre/post-filter, 2 =
+    /// harmonic fill noise (see pitch.rs and harmonic_fill).
+    pub pitch: u8,
+    /// Noise-fill zero bands from this frequency up (6 kHz for music; a
+    /// lower value fills holes in a voice's presence range).
+    pub nf_hz: f64,
 }
 
 impl Options {
     /// Default settings for a noise scale and lowpass.
     pub fn new(noise_db: f64, lowpass_hz: f64) -> Self {
-        Options { noise_db, lowpass_hz, nfl_step: 1.0, attack: 6.0, copy_top_hz: 0.0, hiss_db: f64::NAN }
+        Options { noise_db, lowpass_hz, nfl_step: 1.0, attack: 6.0, copy_top_hz: 0.0, hiss_db: f64::NAN, pitch: 0, nf_hz: 6000.0 }
     }
 
     /// Settings for a target bitrate (speech mode below 64 kbps).
@@ -685,7 +694,10 @@ impl Options {
         // vibration on the voice); see tools/rough_meter.py ("harm")
         let copy_top_hz = if kbps < 40.0 { lowpass_hz } else if kbps < 56.0 { 2.0 * lowpass_hz } else { 0.0 };
         let hiss_db = if kbps < 56.0 { -6.0 } else { f64::NAN };
-        Options { noise_db, lowpass_hz, nfl_step, attack, copy_top_hz, hiss_db }
+        // the pitch tools measured no better than without them (see README);
+        // they stay in the format, off, for listening tests
+        let pitch = 0;
+        Options { noise_db, lowpass_hz, nfl_step, attack, copy_top_hz, hiss_db, pitch, nf_hz: 6000.0 }
     }
 }
 
@@ -750,6 +762,11 @@ struct Prepared {
     coefs: Vec<Vec<Vec<f64>>>,
     /// Masking thresholds per block per channel (bands; short = 8 x bands).
     thr: Vec<Vec<Vec<f64>>>,
+    /// Pitch filter per segment of M samples (None = off; version 8).
+    pf: Option<Vec<Pf>>,
+    /// 1: time-domain pre/post-filter (pf per output segment); 2: harmonic
+    /// shaping of the decoder's fill noise (pf per block, centred on it).
+    pf_mode: u8,
 }
 
 struct Psys {
@@ -757,8 +774,10 @@ struct Psys {
     short: Psy,
 }
 
-fn prepare(original: &[u8], attack: f64) -> Result<(Prepared, Psys), String> {
+fn prepare(original: &[u8], attack: f64, pitch_mode: u8) -> Result<(Prepared, Psys), String> {
     let attack = if tune().attack > 0.0 { tune().attack } else { attack };
+    let pf_mode = if tune().pf >= 0.0 { if tune().pf != 0.0 { tune().pf_mode as u8 } else { 0 } } else { pitch_mode };
+    let pitch_on = pf_mode != 0;
     let w = wav::parse(original)?;
     let ch = w.channels as usize;
     if ch > 2 {
@@ -774,6 +793,30 @@ fn prepare(original: &[u8], attack: f64) -> Result<(Prepared, Psys), String> {
     }
     let nblocks = frames.div_ceil(M) + 1;
     let kinds = choose_windows(&w.samples, ch, frames, nblocks, attack);
+    // version 8: pitch per segment from the mono mix, then the pre-filtered
+    // channels the transform codes (thresholds stay the original's)
+    let prefiltered = pitch_on && pf_mode == 1;
+    let (pf, filtered): (Option<Vec<Pf>>, Vec<Vec<f64>>) = if pitch_on && pf_mode == 2 {
+        // one pitch per block, centred on its window: block b's window
+        // [(b-1)M, (b+1)M) is centred on sample bM
+        let mut mono = vec![0.0; M / 2];
+        mono.extend((0..frames).map(|i| (0..ch).map(|c| w.samples[i * ch + c] as f64).sum::<f64>() / ch as f64));
+        (Some(pitch::analyze(&mono, M, nblocks, tune().pf_corr, tune().pf_str)), Vec::new())
+    } else if prefiltered {
+        let mono: Vec<f64> = (0..frames).map(|i| (0..ch).map(|c| w.samples[i * ch + c] as f64).sum::<f64>() / ch as f64).collect();
+        let pf = pitch::analyze(&mono, M / pitch::SUB, nblocks * pitch::SUB, tune().pf_corr, tune().pf_str);
+        let f = (0..ch)
+            .map(|c| {
+                let x: Vec<f64> = (0..frames).map(|i| w.samples[i * ch + c] as f64).collect();
+                pitch::prefilter(&x, M / pitch::SUB, &pf)
+            })
+            .collect();
+        (Some(pf), f)
+    } else {
+        (None, Vec::new())
+    };
+    let mut segp = vec![0.0; 2 * M];
+    let mut xsp = vec![0.0; M];
     let mut coefs = Vec::with_capacity(nblocks);
     let mut thr = Vec::with_capacity(nblocks);
     let mut seg = vec![0.0; 2 * M];
@@ -803,8 +846,24 @@ fn prepare(original: &[u8], attack: f64) -> Result<(Prepared, Psys), String> {
         for c in 0..ch {
             for i in 0..2 * M {
                 let t = (b * M + i) as isize - M as isize;
-                seg[i] = if t >= 0 && (t as usize) < frames { w.samples[t as usize * ch + c] as f64 } else { 0.0 };
+                let inside = t >= 0 && (t as usize) < frames;
+                seg[i] = if inside { w.samples[t as usize * ch + c] as f64 } else { 0.0 };
+                if prefiltered {
+                    segp[i] = if inside { filtered[c][t as usize] } else { 0.0 };
+                }
             }
+            // pre-filtered blocks carry less signal at the harmonics; the
+            // post-filter raises the noise by up to 1/(1-g^2) on average,
+            // so the allowed noise shrinks to match
+            let tscale = match pf.as_ref().filter(|_| prefiltered) {
+                Some(v) => {
+                    // the block's window covers segments (b-1)*SUB .. (b+1)*SUB
+                    let a = b.saturating_sub(1) * pitch::SUB;
+                    let g = v.iter().skip(a).take(2 * pitch::SUB).map(|p| p.gain()).fold(0.0, f64::max);
+                    (1.0 - g * g).powf(tune().pf_thr)
+                }
+                None => 1.0,
+            };
             // short-time thresholds of the block's 8 sub-windows, with
             // forward masking carried over from earlier sub-windows
             win.forward(SHORT, &seg, &mut xs);
@@ -820,13 +879,21 @@ fn prepare(original: &[u8], attack: f64) -> Result<(Prepared, Psys), String> {
             }
             let mut x = vec![0.0; M];
             if kind == SHORT {
-                x.copy_from_slice(&xs);
-                bt.push(ts);
+                if prefiltered {
+                    win.forward(SHORT, &segp, &mut xsp);
+                    x.copy_from_slice(&xsp);
+                } else {
+                    x.copy_from_slice(&xs);
+                }
+                bt.push(ts.iter().map(|v| v * tscale).collect());
             } else {
                 win.forward(kind, &seg, &mut x);
                 let mut tl = psys.long.analyze(&x).1;
                 for (t, &k) in tl.iter_mut().zip(&tilt_l) {
-                    *t *= k;
+                    *t *= k * tscale;
+                }
+                if prefiltered {
+                    win.forward(kind, &segp, &mut x);
                 }
                 if slack > 0.0 {
                     for (bi, t) in tl.iter_mut().enumerate() {
@@ -842,7 +909,7 @@ fn prepare(original: &[u8], attack: f64) -> Result<(Prepared, Psys), String> {
         coefs.push(bc);
         thr.push(bt);
     }
-    Ok((Prepared { ch, rate: w.sample_rate, frames, kinds, coefs, thr }, psys))
+    Ok((Prepared { ch, rate: w.sample_rate, frames, kinds, coefs, thr, pf, pf_mode }, psys))
 }
 
 /// Encoder tuning knobs. Defaults are the tuned values; `MAL_TUNE`
@@ -859,7 +926,7 @@ struct Tune {
     /// Fill zero bands above the coding cutoff, up to TOP_HZ.
     air: bool,
     /// Zero bands below this frequency stay silent (tonal bass and mids
-    /// do not sound like noise).
+    /// do not sound like noise). 0 = Options::nf_hz.
     nf_hz: f64,
     /// Noise inside coded bands from this frequency up (multiple of 250).
     inner_hz: f64,
@@ -897,6 +964,15 @@ struct Tune {
     /// 999 = off).
     copy_top: f64,
     hiss: f64,
+    /// Pitch filter: override on/off (negative = auto), the correlation
+    /// below which it is off, the gain per unit correlation, and the
+    /// exponent of the threshold correction (1 - g^2)^pf_thr.
+    pf: f64,
+    pf_corr: f64,
+    pf_str: f64,
+    pf_thr: f64,
+    /// 1 = pre/post-filter, 2 = harmonic fill noise.
+    pf_mode: f64,
 }
 
 fn tune() -> Tune {
@@ -905,9 +981,9 @@ fn tune() -> Tune {
 }
 
 fn read_tune() -> Tune {
-    let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 6000.0, inner_hz: INNER_HZ, copy: true, split: 0.0, nmode: 0.0,
+    let mut t = Tune { nf_gain: 1.0, inner_gain: 0.0, pns: 1.0, air: true, nf_hz: 0.0, inner_hz: INNER_HZ, copy: true, split: 0.0, nmode: 0.0,
         rnd: 0.38, tilt_low: 15.0, tilt_high: 3.0, fwd: 0.8, ms_bias: 1.0,
-        tone_off: 11.0, noise_off: 8.0, top: 0.0, nfl_step: 0.0, nfl_hold: 0.0, attack: 0.0, copy_top: -1.0, hiss: f64::NAN };
+        tone_off: 11.0, noise_off: 8.0, top: 0.0, nfl_step: 0.0, nfl_hold: 0.0, attack: 0.0, copy_top: -1.0, hiss: f64::NAN, pf: -1.0, pf_corr: 0.4, pf_str: 0.8, pf_thr: 1.0, pf_mode: 2.0 };
     if let Ok(v) = std::env::var("MAL_TUNE") {
         for kv in v.split(',') {
             let mut it = kv.splitn(2, '=');
@@ -935,6 +1011,11 @@ fn read_tune() -> Tune {
                 "attack" => t.attack = x,
                 "copy_top" => t.copy_top = x,
                 "hiss" => t.hiss = x,
+                "pf" => t.pf = x,
+                "pf_corr" => t.pf_corr = x,
+                "pf_str" => t.pf_str = x,
+                "pf_thr" => t.pf_thr = x,
+                "pf_mode" => t.pf_mode = x,
                 "inner_hz" => t.inner_hz = (x / 250.0).round().clamp(0.0, 255.0) * 250.0,
                 _ => {}
             }
@@ -1093,6 +1174,8 @@ fn quantize_into(blk: &mut Block, psy: &Psy, x: &[&[f64]], t: &[&[f64]], scale: 
 struct Models {
     long: Model,
     short: Model,
+    /// Version 8 pitch filter parameters, one set per coded block.
+    pf: Option<PfModel>,
     kind: Vec<Ctr>,
     prev_kind: u32,
 }
@@ -1102,6 +1185,7 @@ impl Models {
         Models {
             long: Model::new(ch, psys.long.bands.len(), M),
             short: Model::new(ch, psys.short.bands.len(), MS),
+            pf: None,
             kind: vec![Ctr::default(); 4 * 3],
             prev_kind: LONG,
         }
@@ -1147,7 +1231,7 @@ impl Coder for Stat {
 /// Bytes each part of the bitstream costs for a WAV file at a fixed noise
 /// scale (for tuning the coder; see examples/bits.rs).
 pub fn bit_stats(original: &[u8], o: &Options) -> Result<[f64; 8], String> {
-    let (p, psys) = prepare(original, o.attack)?;
+    let (p, psys) = prepare(original, o.attack, o.pitch)?;
     let mut st = Stat::default();
     encode_with(&mut st, &p, &psys, o);
     Ok(st.cost.map(|b| b / 8.0))
@@ -1168,6 +1252,9 @@ fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) ->
     if tn.nfl_step <= 0.0 {
         tn.nfl_step = o.nfl_step;
     }
+    if tn.nf_hz <= 0.0 {
+        tn.nf_hz = o.nf_hz;
+    }
     out.push((tn.inner_hz / 250.0) as u8);
     let cutoff_hz = if tn.split > 0.0 { tn.split } else { o.lowpass_hz };
     let cutoff_hz = (cutoff_hz / 250.0).round().clamp(1.0, 255.0) * 250.0;
@@ -1176,6 +1263,7 @@ fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) ->
     out.push((copy_top / 250.0).round().clamp(0.0, 255.0) as u8);
     let hiss = if tn.hiss.is_finite() { tn.hiss } else { o.hiss_db };
     out.push(if hiss.is_finite() && hiss < 120.0 { (hiss.round() + 128.0).clamp(1.0, 255.0) as u8 } else { 0 });
+    out.push(if p.pf.is_some() { p.pf_mode } else { 0 });
     let mut models = Models::new(ch, psys);
     // same bin arithmetic as the decoder (rates under 8 kHz count as 8 kHz)
     let rate = p.rate.max(8000);
@@ -1187,9 +1275,26 @@ fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) ->
     let mut lblk = Block::new(ch, psys.long.bands.len(), M);
     let mut sblk = Block::new(ch, psys.short.bands.len(), MS);
     let nbs = psys.short.bands.len();
-    for ((bc, bt), &kind) in p.coefs.iter().zip(&p.thr).zip(&p.kinds) {
+    if p.pf.is_some() {
+        models.pf = Some(PfModel::default());
+    }
+    for (b, ((bc, bt), &kind)) in p.coefs.iter().zip(&p.thr).zip(&p.kinds).enumerate() {
         enc.cat(0);
         models.code_kind(enc, kind);
+        if let (Some(m), Some(pf)) = (models.pf.as_mut(), p.pf.as_ref()) {
+            enc.cat(7);
+            if p.pf_mode == 2 {
+                // the pitch of this block's own window
+                let mut f = pf.get(b).copied().unwrap_or_default();
+                m.code(enc, &mut f);
+            } else {
+                // block b completes output segments (b-1)*SUB .. b*SUB
+                for j in 0..pitch::SUB {
+                    let mut f = if b > 0 { pf.get((b - 1) * pitch::SUB + j).copied().unwrap_or_default() } else { Pf::default() };
+                    m.code(enc, &mut f);
+                }
+            }
+        }
         if kind == SHORT {
             for j in 0..NSHORT {
                 let x: Vec<&[f64]> = (0..ch).map(|s| &bc[s][j * MS..(j + 1) * MS]).collect();
@@ -1211,7 +1316,7 @@ fn encode_with<C: Coder>(enc: &mut C, p: &Prepared, psys: &Psys, o: &Options) ->
 
 /// Encode with a fixed noise scale.
 pub fn compress(original: &[u8], o: &Options) -> Result<Vec<u8>, String> {
-    let (p, psys) = prepare(original, o.attack)?;
+    let (p, psys) = prepare(original, o.attack, o.pitch)?;
     Ok(encode_prepared(&p, &psys, o))
 }
 
@@ -1219,7 +1324,7 @@ pub fn compress(original: &[u8], o: &Options) -> Result<Vec<u8>, String> {
 /// searching the noise scale. Returns the file and the noise scale used.
 pub fn compress_kbps(original: &[u8], kbps: f64) -> Result<(Vec<u8>, f64), String> {
     let base = Options::for_kbps(0.0, kbps);
-    let (p, psys) = prepare(original, base.attack)?;
+    let (p, psys) = prepare(original, base.attack, base.pitch)?;
     let secs = p.frames as f64 / p.rate.max(1) as f64;
     let target = kbps * 1000.0 * secs / 8.0;
     let (mut lo, mut hi) = (-30.0f64, 40.0f64);
@@ -1239,7 +1344,7 @@ pub fn compress_kbps(original: &[u8], kbps: f64) -> Result<(Vec<u8>, f64), Strin
 
 /// Window types chosen for a WAV file (for statistics).
 pub fn window_stats(original: &[u8]) -> Result<[usize; 4], String> {
-    let (p, _) = prepare(original, 6.0)?;
+    let (p, _) = prepare(original, 6.0, 0)?;
     let mut n = [0; 4];
     for &k in &p.kinds {
         n[k as usize] += 1;
@@ -1367,6 +1472,45 @@ fn dequantize(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], noise: &mut Noise, inn
     }
 }
 
+/// Version 8, mode 2: give the fill noise of a long block the voice's
+/// harmonic pattern. Each noise-filled band is multiplied by the magnitude
+/// of the comb 1 + g e^(-i 2 pi f T) (peaks on the harmonics of period T),
+/// then brought back to its sent energy.
+fn harmonic_fill(blk: &Block, psy: &Psy, x: &mut [Vec<f64>], pf: Pf) {
+    if pf.q == 0 {
+        return;
+    }
+    let g = (pf.gain() * HARMONIC_DEPTH).min(0.95);
+    let m = x[0].len();
+    let shape: Vec<f64> = (0..m)
+        .map(|k| {
+            let phi = std::f64::consts::PI * (k as f64 + 0.5) * pf.t as f64 / m as f64;
+            (1.0 + g * g + 2.0 * g * phi.cos()).sqrt()
+        })
+        .collect();
+    for (s, xs) in x.iter_mut().enumerate() {
+        for (bi, band) in psy.bands.iter().enumerate() {
+            if !blk.zero[s][bi] || !blk.fill[s][bi] {
+                continue;
+            }
+            let v = &mut xs[band.start..band.end];
+            let e0: f64 = v.iter().map(|a| a * a).sum();
+            for (i, a) in v.iter_mut().enumerate() {
+                *a *= shape[band.start + i];
+            }
+            let e1: f64 = v.iter().map(|a| a * a).sum();
+            if e1 > 0.0 {
+                let r = (e0 / e1).sqrt();
+                v.iter_mut().for_each(|a| *a *= r);
+            }
+        }
+    }
+}
+
+/// Comb depth of the harmonic fill per unit of coded gain (part of the
+/// format: the decoder uses it).
+const HARMONIC_DEPTH: f64 = 1.4;
+
 /// Header of a .mal file.
 #[derive(Clone, Debug)]
 pub struct LossyInfo {
@@ -1402,6 +1546,10 @@ pub struct LossyStream<'a> {
     /// First bin rebuilt from lower bins (0 = none), long and short blocks.
     rb_long: Rebuild,
     rb_short: Rebuild,
+    /// Version 8 pitch post-filter, one per channel.
+    post: Vec<PostFilter>,
+    seg: Vec<f64>,
+    pf_mode: u8,
 }
 
 impl<'a> LossyStream<'a> {
@@ -1428,7 +1576,8 @@ impl<'a> LossyStream<'a> {
             2 => (21, 0.0, 0.0),
             3 if data.len() >= 22 => (22, data[21] as f64 * 250.0, 0.0),
             4..=6 if data.len() >= 23 => (23, data[21] as f64 * 250.0, data[22] as f64 * 250.0),
-            _ if data.len() >= 25 => (25, data[21] as f64 * 250.0, data[22] as f64 * 250.0),
+            7 if data.len() >= 25 => (25, data[21] as f64 * 250.0, data[22] as f64 * 250.0),
+            _ if data.len() >= 26 => (26, data[21] as f64 * 250.0, data[22] as f64 * 250.0),
             _ => return Err("corrupt header".into()),
         };
         let (copy_top_hz, hiss_db) = if version >= 7 {
@@ -1436,6 +1585,10 @@ impl<'a> LossyStream<'a> {
         } else {
             (0.0, None)
         };
+        let pf_mode = if version >= 8 { data[25] } else { 0 };
+        if pf_mode != 0 {
+            models.pf = Some(PfModel::default());
+        }
         let top_bin = |m: usize| (copy_top_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
         let split_bin = |m: usize| (split_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
         let inner_bin = |m: usize| (inner_hz / (rate.max(8000) as f64 / 2.0) * m as f64) as usize;
@@ -1468,6 +1621,9 @@ impl<'a> LossyStream<'a> {
             inner_short: inner_bin(MS),
             rb_long: Rebuild { split: split_bin(M), copy_top: top_bin(M), hiss_db },
             rb_short: Rebuild { split: split_bin(MS), copy_top: top_bin(MS), hiss_db },
+            post: (0..ch).map(|_| PostFilter::default()).collect(),
+            seg: vec![0.0; M],
+            pf_mode,
         })
     }
 
@@ -1485,6 +1641,13 @@ impl<'a> LossyStream<'a> {
         }
         let ch = self.info.channels as usize;
         let kind = self.models.code_kind(&mut self.dec, 0);
+        let mut pf = [Pf::default(); pitch::SUB];
+        if let Some(m) = self.models.pf.as_mut() {
+            let n = if self.pf_mode == 2 { 1 } else { pitch::SUB };
+            for f in pf.iter_mut().take(n) {
+                m.code(&mut self.dec, f);
+            }
+        }
         if kind == SHORT {
             for j in 0..NSHORT {
                 self.models.short.code_block(&mut self.dec, &mut self.sblk, &self.psys.short);
@@ -1496,6 +1659,9 @@ impl<'a> LossyStream<'a> {
         } else {
             self.models.long.code_block(&mut self.dec, &mut self.lblk, &self.psys.long);
             dequantize(&self.lblk, &self.psys.long, &mut self.x, &mut self.noise, self.inner_long, self.rb_long);
+            if self.pf_mode == 2 {
+                harmonic_fill(&self.lblk, &self.psys.long, &mut self.x, pf[0]);
+            }
         }
         if self.dec.overrun > 4 {
             return Err("file is truncated".into());
@@ -1510,8 +1676,17 @@ impl<'a> LossyStream<'a> {
         for s in 0..ch {
             self.win.inverse(kind, &self.x[s], &mut self.y);
             for i in 0..n {
-                let v = (self.tail[s][i] + self.y[i]).round().clamp(-32768.0, 32767.0);
-                out[base + i * ch + s] = v as i32;
+                self.seg[i] = self.tail[s][i] + self.y[i];
+            }
+            if self.pf_mode == 1 {
+                let l = M / pitch::SUB;
+                for (j, f) in pf.iter().enumerate() {
+                    let (a, e) = ((j * l).min(n), ((j + 1) * l).min(n));
+                    self.post[s].run(&mut self.seg[a..e], *f);
+                }
+            }
+            for i in 0..n {
+                out[base + i * ch + s] = self.seg[i].round().clamp(-32768.0, 32767.0) as i32;
             }
             self.tail[s].copy_from_slice(&self.y[M..]);
         }
@@ -1639,6 +1814,38 @@ mod tests {
         let ratio = e(&mut got.iter().copied()) / e(&mut s.iter().map(|&x| x as f64));
         eprintln!("16 kbps: {} B, energy ratio {ratio:.2}", c.len());
         assert!((0.6..1.4).contains(&ratio), "energy ratio {ratio:.2}");
+    }
+
+    #[test]
+    fn pitch_tools_round_trip() {
+        // voiced 150 Hz pulse train with a little noise, 2 s mono, at a low
+        // rate: both version 8 pitch tools must decode to the right length,
+        // keep the energy, and stay close to the plain encode
+        let mut rng = Noise(777);
+        let s: Vec<i16> = (0..2 * 44100)
+            .map(|i| {
+                let ph = (i as f64 * 150.0 / 44100.0).fract();
+                (6000.0 * (-ph * 25.0).exp() + 300.0 * rng.next()) as i16
+            })
+            .collect();
+        let f = wav16(1, &s);
+        let e = |v: &[i16]| v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+        let decode = |pitch: u8, nf_hz: f64| {
+            let o = Options { pitch, nf_hz, ..Options::for_kbps(12.0, 24.0) };
+            let c = compress(&f, &o).unwrap();
+            assert_eq!(c[25], pitch);
+            let d = decompress(&c).unwrap();
+            assert_eq!(d.len(), f.len());
+            let got: Vec<i16> = d[44..].chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            let err: f64 = s.iter().zip(&got).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum();
+            (e(&got) / e(&s), 10.0 * (e(&s) / err).log10(), c.len())
+        };
+        for (pitch, nf) in [(0, 6000.0), (1, 2000.0), (2, 2000.0)] {
+            let (ratio, snr, size) = decode(pitch, nf);
+            eprintln!("pitch tool {pitch}: {size} B, energy ratio {ratio:.2}, SNR {snr:.1} dB");
+            assert!((0.7..1.3).contains(&ratio), "tool {pitch}: energy ratio {ratio:.2}");
+            assert!(snr > 3.0, "tool {pitch}: SNR {snr:.1} dB");
+        }
     }
 
     #[test]
