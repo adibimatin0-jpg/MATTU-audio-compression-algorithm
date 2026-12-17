@@ -694,10 +694,12 @@ impl Options {
         // vibration on the voice); see tools/rough_meter.py ("harm")
         let copy_top_hz = if kbps < 40.0 { lowpass_hz } else if kbps < 56.0 { 2.0 * lowpass_hz } else { 0.0 };
         let hiss_db = if kbps < 56.0 { -6.0 } else { f64::NAN };
-        // the pitch tools measured no better than without them (see README);
-        // they stay in the format, off, for listening tests
-        let pitch = 0;
-        Options { noise_db, lowpass_hz, nfl_step, attack, copy_top_hz, hiss_db, pitch, nf_hz: 6000.0 }
+        // below 40 kbps: fill the hole under the coded band with noise, and
+        // give the fill noise the voice's harmonic pattern (pitch tool 2).
+        // Chosen by ear (listening test 2026-12-17: most focused and clean);
+        // the meters scored it level with the plain version
+        let (pitch, nf_hz) = if kbps < 40.0 { (2, 2000.0) } else { (0, 6000.0) };
+        Options { noise_db, lowpass_hz, nfl_step, attack, copy_top_hz, hiss_db, pitch, nf_hz }
     }
 }
 
@@ -1806,6 +1808,7 @@ mod tests {
         assert_eq!(c[4], VERSION);
         // speech mode: copy limit and hiss detection on (header bytes 23-24)
         assert!(c[23] > 0 && c[24] > 0, "copy_top {} hiss {}", c[23], c[24]);
+        assert_eq!(c[25], 2, "harmonic fill noise on in speech mode");
         assert!(c.len() as f64 <= 16.0 * 1000.0 * 3.0 / 8.0);
         let d = decompress(&c).unwrap();
         assert_eq!(d.len(), f.len());
