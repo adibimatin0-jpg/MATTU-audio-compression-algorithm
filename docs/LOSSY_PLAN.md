@@ -106,6 +106,8 @@ Limits to keep in mind: each phase adds format features, so each one is a new fo
 
 - **Buzzy fricatives fixed (2026-12-16), format version 7.** First listening test of speech mode: "f" and "ch" sounded noisy and buzzy. The cause was narrow copy patches repeated many times, which puts a comb pattern into hiss. A new meter (`tools/fric_meter.py`, "comb") measures it and agrees with the ear. The decoder now rebuilds hiss blocks, and anything above twice the split, as noise, with no extra bits. The buzz is down to Opus's level; NSIM, which cannot hear this, drops by 0.003. Lesson: NSIM is blind to texture inside a band, so every treble-rebuild change needs this meter or a listening test. Confirmed by ear on 2026-12-17: the fricatives are clean now.
 
+- **Vibration on voices fixed (2026-12-17), encoder only.** Second listening test: a small vibration on the voices. The copied treble put harmonics off the voice's pitch, and copied MDCT values wobble from block to block (wrong phase), even with a pitch-aligned shift (tried and dropped). Below 40 kbps the voice is now coded up to 3-4.5 kHz with noise above, and nothing is copied. Harmonic match ("harm", `tools/rough_meter.py`) at 16 kbps went from 0.11 to 0.23 (Opus 0.40). To get closer to Opus at 16 kbps the coder itself needs to be better at harmonics: a pitch predictor (long-term prediction) for the coded band.
+
 ## The player
 
 Done in this step: `player/mattu-player.html` plays `.mal` as well as `.mau`. It picks the format by the file's magic bytes. Every later phase rebuilds the player (`sh player/build.sh`) so it always plays the newest format.

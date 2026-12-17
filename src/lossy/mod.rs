@@ -679,7 +679,12 @@ impl Options {
     pub fn for_kbps(noise_db: f64, kbps: f64) -> Self {
         let lowpass_hz = if tune().copy { split_for(kbps) } else { lowpass_for(kbps) };
         let (nfl_step, attack) = low_rate_for(kbps);
-        let (copy_top_hz, hiss_db) = if kbps < 56.0 { (2.0 * lowpass_hz, -6.0) } else { (0.0, f64::NAN) };
+        // below 40 kbps nothing is copied: the voice's harmonics are coded up
+        // to the split and the rest is noise. Copied MDCT harmonics do not sit
+        // on the voice's own and wobble from block to block (heard as a
+        // vibration on the voice); see tools/rough_meter.py ("harm")
+        let copy_top_hz = if kbps < 40.0 { lowpass_hz } else if kbps < 56.0 { 2.0 * lowpass_hz } else { 0.0 };
+        let hiss_db = if kbps < 56.0 { -6.0 } else { f64::NAN };
         Options { noise_db, lowpass_hz, nfl_step, attack, copy_top_hz, hiss_db }
     }
 }
@@ -719,7 +724,7 @@ pub fn lowpass_for(kbps: f64) -> f64 {
 pub fn split_for(kbps: f64) -> f64 {
     // Below 64 kbps (speech, podcasts) a lower split leaves more bits for the
     // core band: tuned on data/podset (tools/fetch_podset.py).
-    let pts = [(16.0, 2000.0), (24.0, 3500.0), (32.0, 4500.0), (48.0, 6250.0), (64.0, 7500.0), (80.0, 9000.0), (96.0, 10000.0), (128.0, 11500.0), (192.0, 15000.0), (256.0, 17000.0)];
+    let pts = [(16.0, 3000.0), (24.0, 4500.0), (32.0, 4500.0), (48.0, 6250.0), (64.0, 7500.0), (80.0, 9000.0), (96.0, 10000.0), (128.0, 11500.0), (192.0, 15000.0), (256.0, 17000.0)];
     let hz = if kbps <= pts[0].0 {
         pts[0].1
     } else if kbps >= pts[pts.len() - 1].0 {

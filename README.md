@@ -143,7 +143,7 @@ So on new material MATTU wins at 96-128 kbps and loses at 64-80. The loss sits a
 
 Bit accounting showed what was wrong at low rates: at 16 kbps, **42% of the file was the treble envelope** (the levels of the noise-filled and replicated bands up to 20 kHz, every block), and another 20% scale factors. Short blocks made it worse: 18% of speech blocks switched to 8 short windows, each with its own levels. Below 64 kbps the encoder now switches to a speech mode, chosen by bitrate:
 
-- the replication split drops with the bitrate (2 kHz at 16 kbps, 3.5 kHz at 24, 4.5 kHz at 32, 6.25 kHz at 48);
+- the coded band ends lower (3 kHz at 16 kbps, 4.5 kHz at 24 and 32, 6.25 kHz at 48); below 40 kbps everything above it is noise, not copies;
 - fill levels are sent in coarser steps (6 dB at 16 kbps, 4.5 dB at 24, 3 dB at 32, unchanged from 48);
 - short blocks need a 3x stronger attack (20 instead of 6 below 28 kbps, 12 up to 56);
 - format version 6 predicts each fill level from the band below in the same block plus how the two bands differed in the last block (speech gets louder and quieter by syllable, but its spectral shape moves slowly). That saves 11-16% of the envelope bits.
@@ -152,9 +152,9 @@ Only the predictor is a format change: version 5 files still decode identically,
 
 | Target (mono) | Opus | MP3 (LAME) | MATTU before | **MATTU speech mode (v7)** | 1 hour of podcast |
 |---|---|---|---|---|---|
-| 16 kbps | **0.9356** | 0.7752 (32 kbps, its minimum) | 0.8290 | 0.9296 | 7 MB |
-| 24 kbps | **0.9591** | 0.7898 (32 kbps) | 0.9262 | 0.9509 | 11 MB |
-| 32 kbps | **0.9671** | 0.8236 | 0.9593 | 0.9635 | 14 MB |
+| 16 kbps | **0.9356** | 0.7752 (32 kbps, its minimum) | 0.8290 | 0.9195 | 7 MB |
+| 24 kbps | **0.9591** | 0.7898 (32 kbps) | 0.9262 | 0.9476 | 11 MB |
+| 32 kbps | **0.9671** | 0.8236 | 0.9593 | 0.9615 | 14 MB |
 | 48 kbps | 0.9768 | 0.9469 | 0.9795 | **0.9782** | 22 MB |
 | 64 kbps | **0.9929** | 0.9884 | 0.9915 | 0.9915 | 29 MB |
 
@@ -165,7 +165,15 @@ Only the predictor is a format change: version 5 files still decode identically,
 
 Averaged over the three podcast clips, comb went from +0.125 to -0.010 at 16 kbps, from +0.403 to +0.009 at 24 and from +0.331 to +0.036 at 32 (Opus: -0.003 to -0.004). NSIM drops slightly (16 kbps 0.9326 → 0.9296, 24 kbps 0.9535 → 0.9509), because NSIM only compares loudness and cannot hear the buzz. Tried first: the per-band noise flag from version 4, decided by the encoder. It removes the buzz too, but the flags flip so often that they cost 1.3 kbps, 8% of a 16 kbps file. Pure noise above the split removes the buzz but loses the voice's harmonics at 2-4 kHz. Music (64 kbps and up) keeps both rules off and decodes exactly as before. **Confirmed by ear (2026-12-17):** in a second listening test the "f" and "ch" sounds at 16 and 24 kbps were clean.
 
-At 16 kbps MATTU now beats Opus in the bass and mids (0.952 against 0.936 for 0.5-4 kHz) and trails it in the treble. The uncompressed source is 318 MB an hour (44.1 kHz mono 16-bit), so 32 kbps is 22x smaller and 16 kbps is 45x smaller. Tried and not kept: a hard bandwidth cap at 8-11 kHz (better voice band, but the lost treble scores much worse), holding fill levels steady over time (worse treble), rebuilding speech treble with noise instead of copies (worse). Going further needs a real speech tool: a long-term pitch predictor, or linear prediction of the spectral envelope instead of per-band scale factors (now the largest side cost). **Caveat:** fewer short blocks can let pre-echo through on plosives, which NSIM only partly hears: listen before trusting the 16-24 kbps numbers.
+**Fix for a vibration on voices (encoder only, still version 7).** The next listening test heard a small vibration on the voices. The cause was the copied treble on vowels. Copied MDCT harmonics, shifted by a fixed 500 Hz, do not sit on the voice's own harmonics, and they wobble from block to block. `tools/rough_meter.py` now measures this ("harm": how well the decoded harmonic pattern at 1.5-5 kHz matches the original, 0..1). Averaged over the three podcast clips, before → after (Opus):
+
+| | 16 kbps | 24 kbps | 32 kbps |
+|---|---|---|---|
+| harm | 0.105 → **0.232** (0.402) | 0.374 → **0.453** (0.536) | 0.649 → **0.651** (0.629) |
+
+Below 2 kHz MATTU's harmonics match the original better than Opus's (0.89 against 0.73 at 0.5-1 kHz). The loss was all in the copied range (0.07 at 2-3 kHz). Below 40 kbps nothing is copied any more: the voice is coded up to a higher split (3 kHz at 16 kbps, 4.5 kHz at 24 and 32), with noise above. The format already allowed this (copy limit = split), so files still decode with the same player. NSIM drops by up to 0.01 (16 kbps 0.9296 → 0.9195, 24 kbps 0.9509 → 0.9476, 32 kbps 0.9635 → 0.9615), because it cannot hear the wobble. Tried first: sending a pitch-aligned copy shift per block (a format change). It moved harm only from 0.11 to 0.14, because copied MDCT values keep the wrong phase from block to block whatever the shift. Dropped.
+
+At 16 kbps MATTU matches Opus in the bass and mids (0.937 against 0.936 for 0.5-4 kHz) and trails it in the treble. The uncompressed source is 318 MB an hour (44.1 kHz mono 16-bit), so 32 kbps is 22x smaller and 16 kbps is 45x smaller. Tried and not kept: a hard bandwidth cap at 8-11 kHz (better voice band, but the lost treble scores much worse), holding fill levels steady over time (worse treble), rebuilding speech treble with noise instead of copies (worse). Going further needs a real speech tool: a long-term pitch predictor, or linear prediction of the spectral envelope instead of per-band scale factors (now the largest side cost). **Caveat:** fewer short blocks can let pre-echo through on plosives, which NSIM only partly hears: listen before trusting the 16-24 kbps numbers.
 
 On the synthetic clips MAL4 beats Opus at every rate (0.9953 against 0.9862 at Opus 64). MAL4 at 64 kbps scores like MAL3 at about 80, so the same quality for roughly 20% fewer bits. The NMR meter scores MAL4 much worse (about -5 to -9 at 64-96 kbps). That is expected: rebuilt treble is not the original waveform, and NMR counts any difference as noise. **Caveat:** NSIM only compares loudness in 32 bands over time. It cannot hear whether copied treble has the right timbre inside a band (replication can sound metallic), so listening tests decide.
 

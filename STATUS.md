@@ -48,6 +48,8 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
   Version 7 (after a listening test: buzzy "f"/"ch"): hiss detection and a copy limit for the treble rebuild; buzz measured by
   `tools/fric_meter.py` (comb at 24 kbps 0.40 -> 0.01, Opus 0.00). NSIM 16/24 kbps now 0.9296/0.9509.
   Listening test 2026-12-17: fricatives clean at 16 and 24 kbps (before the fix: noisy at both).
+  Listening test 2026-12-17 #2: a small vibration on voices = copied harmonics off the voice's pitch. Below 40 kbps no copy any more
+  (split 3 kHz at 16, 4.5 kHz at 24-32, noise above); `tools/rough_meter.py` "harm" 16 kbps 0.105 -> 0.232 (Opus 0.402).
   Next for speech: scale factors are now the biggest side cost (LPC envelope?), and a pitch predictor.
 
 ## Next ideas, in order
