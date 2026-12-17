@@ -47,6 +47,7 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
   `split_for`): MATTU vs Opus NSIM 16: 0.9326 vs 0.9356, 24: 0.9535 vs 0.9591, 32: 0.9671 vs 0.9671, 48: 0.9817 vs 0.9768.
   Version 7 (after a listening test: buzzy "f"/"ch"): hiss detection and a copy limit for the treble rebuild; buzz measured by
   `tools/fric_meter.py` (comb at 24 kbps 0.40 -> 0.01, Opus 0.00). NSIM 16/24 kbps now 0.9296/0.9509.
+  Listening test 2026-12-17: fricatives clean at 16 and 24 kbps (before the fix: noisy at both).
   Next for speech: scale factors are now the biggest side cost (LPC envelope?), and a pitch predictor.
 
 ## Next ideas, in order
