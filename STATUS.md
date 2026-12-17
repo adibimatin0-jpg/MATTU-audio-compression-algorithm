@@ -51,7 +51,7 @@ Pipeline: stereo mode per frame -> LPC 1-8 per frame -> LMS 512 -> 16 -> 4 -> 2 
   Listening test 2026-12-17 #2: a small vibration on voices = copied harmonics off the voice's pitch. Below 40 kbps no copy any more
   (split 3 kHz at 16, 4.5 kHz at 24-32, noise above); `tools/rough_meter.py` "harm" 16 kbps 0.105 -> 0.232 (Opus 0.402).
   Listening test 2026-12-17 #3: vibration gone.
-  Pitch tools (version 8, off by default): pitch pre/post-filter and harmonic fill noise. Neither beats the default by NSIM or harm;
+  Pitch tools (version 8): pitch pre/post-filter (off) and harmonic fill noise. Neither beats the default by NSIM or harm;
   hole fill under the coded band (nf_hz 2000) raises NSIM at 16 kbps 0.9194 -> 0.9259 but lowers harm. Listening test 2026-12-17 #4 picked hole fill + harmonic fill noise (D); default below 40 kbps since then
   (podcast-test-5: A current, B hole fill, C + pitch filter, D + harmonic noise).
   Next for speech: scale factors are now the biggest side cost (LPC envelope?), and a pitch predictor.
